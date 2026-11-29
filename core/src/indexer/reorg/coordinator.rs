@@ -1477,6 +1477,29 @@ mod tests {
         assert_eq!(coordinator.window.get(12), Some(&(hash(12), hash(11))));
     }
 
+    #[tokio::test]
+    async fn test_inconsistent_rpc_parent_is_not_a_reorg() {
+        // Memory and the RPC agree on blocks 10, 11, 12.
+        let canonical: Vec<AnyRpcBlock> =
+            (10..=12).map(|n| make_canonical_block(n, hash(n as u8), hash(n as u8 - 1))).collect();
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+        let window = make_window_with_blocks(&[(10, 10, 9), (11, 11, 10), (12, 12, 11)]);
+        let mut coordinator = make_coordinator_with_provider(window, provider);
+
+        // But one call to the RPC returns block 13 with a parent that isn't 12.
+        // That looks like 12 was replaced (a reorg), but re-fetching the window
+        // shows 12 unchanged, so the poll was just inconsistent.
+        let result = coordinator.on_new_block(13, hash(13), hash(99)).await.unwrap();
+        // We don't treat this as a reorg, and 13 isn't stored.
+        assert!(
+            result.is_none(),
+            "got a reorg task: {:?}",
+            result.map(|t| (t.fork_point, t.detection_point))
+        );
+        assert_eq!(coordinator.window.get(13), None);
+    }
+
     // ======================================================================
     // End-to-end: reth reorg notification → coordinator → FinalizedBuffer
     //
