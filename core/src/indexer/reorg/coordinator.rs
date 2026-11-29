@@ -408,6 +408,18 @@ impl ReorgCoordinator {
         got: B256,
         kind: MismatchKind,
     ) -> anyhow::Result<Option<ReorgTask>> {
+        let Some((fork_point, canonical_blocks)) = self.find_fork_point().await? else {
+            warn!(
+                network = %self.network,
+                block_number,
+                %expected,
+                %got,
+                "{} hash mismatch from inconsistent RPC response - ignoring",
+                kind.as_str()
+            );
+            return Ok(None);
+        };
+
         warn!(
             network = %self.network,
             block_number,
@@ -418,7 +430,6 @@ impl ReorgCoordinator {
         );
         metrics::record_reorg_detection_source(&self.network, "rpc");
 
-        let (fork_point, canonical_blocks) = self.find_fork_point().await?;
         let depth = block_number.saturating_sub(fork_point) + 1;
         metrics::record_reorg(&self.network, depth);
 
@@ -573,7 +584,7 @@ impl ReorgCoordinator {
     /// Returns `(fork_point, canonical_blocks)` where canonical_blocks are the
     /// `(block_number, block_hash, parent_hash)` tuples fetched from the RPC,
     /// so callers can reuse them without a second fetch.
-    async fn find_fork_point(&self) -> anyhow::Result<(u64, Vec<(u64, B256, B256)>)> {
+    async fn find_fork_point(&self) -> anyhow::Result<Option<(u64, Vec<(u64, B256, B256)>)>> {
         let block_numbers = self.window.block_numbers();
         anyhow::ensure!(!block_numbers.is_empty(), "Cannot find fork point: window is empty");
 
@@ -594,12 +605,11 @@ impl ReorgCoordinator {
         let canonical_blocks: Vec<(u64, B256, B256)> =
             blocks.iter().map(|b| (b.header.number, b.header.hash, b.header.parent_hash)).collect();
 
-        let fork_point = match self.window.find_fork_point(&canonical) {
-            Some(last_match) => last_match + 1,
-            None => block_numbers[0],
-        };
-
-        Ok((fork_point, canonical_blocks))
+        Ok(match self.window.find_fork_point(&canonical) {
+            Some(last_match) if Some(last_match) == self.window.latest_block() => None,
+            Some(last_match) => Some((last_match + 1, canonical_blocks)),
+            None => Some((block_numbers[0], canonical_blocks)),
+        })
     }
 
     /// Execute a reorg task through the coordinator, keeping internals encapsulated.
@@ -1438,6 +1448,27 @@ mod tests {
         let task = result.expect("a deep reorg (2 blocks) must be detected");
         assert_eq!(task.fork_point, 11, "only 10 still matches canonical");
         assert_eq!(task.detection_point, 12);
+        assert_eq!(coordinator.window.get(12), Some(&(hash(12), hash(11))));
+    }
+
+    #[tokio::test]
+    async fn test_inconsistent_rpc_head_is_not_a_reorg() {
+        // Memory and the RPC agree on blocks 10, 11, 12.
+        let canonical: Vec<AnyRpcBlock> =
+            (10..=12).map(|n| make_canonical_block(n, hash(n as u8), hash(n as u8 - 1))).collect();
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+        let window = make_window_with_blocks(&[(10, 10, 9), (11, 11, 10), (12, 12, 11)]);
+        let mut coordinator = make_coordinator_with_provider(window, provider);
+
+        // But one call to the RPC somehow returns a different hash for block 12.
+        let result = coordinator.on_new_block(12, hash(13), hash(11)).await.unwrap();
+        // We don't treat this an an reorg.
+        assert!(
+            result.is_none(),
+            "got a reorg task: {:?}",
+            result.map(|t| (t.fork_point, t.detection_point))
+        );
         assert_eq!(coordinator.window.get(12), Some(&(hash(12), hash(11))));
     }
 
