@@ -111,7 +111,7 @@ impl ReorgCoordinator {
         warn!(
             network = %self.network,
             watermark,
-            "RPC endpoint switched - suspending parent-hash reorg validation until the new endpoint's tip passes the last validated block"
+            "RPC endpoint switched - suspending reorg hash validation until the new endpoint's tip passes the last validated block"
         );
     }
 
@@ -312,7 +312,7 @@ impl ReorgCoordinator {
             info!(
                 network = %self.network,
                 watermark,
-                "Reorg window revalidated after endpoint switch - resuming parent-hash validation"
+                "Reorg window revalidated after endpoint switch - resuming reorg hash validation"
             );
             return Ok(None);
         };
@@ -581,9 +581,10 @@ impl ReorgCoordinator {
     }
 
     /// Find the fork point by comparing window entries against canonical chain from RPC.
-    /// Returns `(fork_point, canonical_blocks)` where canonical_blocks are the
+    /// Returns `Some((fork_point, canonical_blocks))` where canonical_blocks are the
     /// `(block_number, block_hash, parent_hash)` tuples fetched from the RPC,
-    /// so callers can reuse them without a second fetch.
+    /// so callers can reuse them without a second fetch. Returns `None` when every
+    /// window entry matches the RPC, i.e. there is no fork.
     async fn find_fork_point(&self) -> anyhow::Result<Option<(u64, Vec<(u64, B256, B256)>)>> {
         let block_numbers = self.window.block_numbers();
         anyhow::ensure!(!block_numbers.is_empty(), "Cannot find fork point: window is empty");
@@ -934,7 +935,7 @@ mod tests {
     // hashes from a lagging replacement endpoint. These tests lock in the
     // mitigation: no rollback while suspended, full window revalidation on
     // resume, and real reorgs still detected (both below the watermark via
-    // the revalidation and above it via normal parent-hash validation).
+    // the revalidation and above it via reorg hash validation).
     // ======================================================================
 
     use crate::provider::mock::MockChainProvider;
@@ -1467,7 +1468,7 @@ mod tests {
 
         // But one call to the RPC somehow returns a different hash for block 12.
         let result = coordinator.on_new_block(12, hash(13), hash(11)).await.unwrap();
-        // We don't treat this an an reorg.
+        // We don't treat this as an reorg.
         assert!(
             result.is_none(),
             "got a reorg task: {:?}",

@@ -205,7 +205,7 @@ What this does and does not guarantee:
   with backoff; head requests do not wait during that time), when HyperSync has not ingested the block within 5 seconds,
   or when the HyperSync query errors. `rindexer_hypersync_head_fallback_total{reason}` counts these, so you can see what
   share of your head ranges were served verified.
-- Your RPC node still supplies the latest block header, so parent-hash reorg detection (`reorg_handling`),
+- Your RPC node still supplies the latest block header, so reorg hash validation (`reorg_handling`),
   `reorg_safe_distance` and the bloom-filter shortcut work as before. Note the bloom shortcut can skip a head block on the
   RPC header's `logsBloom` alone; set `disable_logs_bloom_checks: true` if you want every head block to go through HyperSync.
 - HyperSync serves canonical data only and never marks logs `removed`, so the live loop's removed-logs reorg signal does
