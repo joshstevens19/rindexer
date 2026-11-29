@@ -1038,21 +1038,25 @@ mod tests {
     async fn test_real_reorg_above_watermark_detected_after_window_rebuild() {
         // After a clean resume, a REAL reorg on the new endpoint (parent-hash
         // mismatch above the validated watermark) must still be detected.
-        let canonical: Vec<AnyRpcBlock> = (100..=106)
+        // The RPC's chain after the reorg: 100..=105 unchanged, 106 replaced by 106' (hash(230)).
+        let mut canonical: Vec<AnyRpcBlock> = (100..=105)
             .map(|n| make_canonical_block(n, hash(n as u8), hash(n as u8 - 1)))
             .collect();
+        // 106'
+        canonical.push(make_canonical_block(106, hash(230), hash(105)));
         let provider: Arc<dyn ChainProvider> =
             Arc::new(MockChainProvider::new(1).with_blocks(canonical));
         let mut coordinator = make_coordinator_with_provider(window_100_to(105), provider);
 
         coordinator.suspend_for_endpoint_switch();
+        // We saw the original 106 before it was reorged out.
         let result = coordinator.on_new_block(106, hash(106), hash(105)).await.unwrap();
         assert!(result.is_none(), "clean resume first");
 
-        // Block 107 whose parent hash does not match block 106 → fork.
+        // 107' whose parent (106') does not match the stored 106 → fork at 106.
         let result = coordinator.on_new_block(107, hash(231), hash(230)).await.unwrap();
         let task = result.expect("a real reorg above the watermark must still be detected");
-        assert_eq!(task.fork_point, 107, "window matches canonical through 106");
+        assert_eq!(task.fork_point, 106, "window matches canonical through 105");
         assert_eq!(task.detection_point, 107);
     }
 
