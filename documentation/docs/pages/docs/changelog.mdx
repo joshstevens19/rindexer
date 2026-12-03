@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: a table `if`/`filter` condition with an `@column` table reference (e.g. `if: "$value > @balance"`) or a quoted string literal no longer fails manifest validation with "not found in event ABI"
 - fix: `filter_expression` and `conditions` comparing a zero or positive value against a negative number (e.g. `tick > -100`) no longer fail to evaluate and drop the event
 
 ### Features
