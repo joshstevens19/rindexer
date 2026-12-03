@@ -12,6 +12,7 @@
 
 ### Features
 -------------------------------------------------
+- feat: `reorg_safe_distance: true` on HyperEVM (chain id `999`) and HyperEVM testnet (`998`) now defaults to 24 blocks instead of the 64-block fallback for unknown chains. HyperEVM blocks are secured by HyperBFT, which has one-block finality, so live indexing trails the head by 24 blocks instead of 64. The default RPC lag threshold and the default reorg block-hash window (twice the distance) on these chains are derived from the same value. A custom `reorg_safe_distance: <blocks>` still takes precedence.
 
 ## Releases
 -------------------------------------------------
