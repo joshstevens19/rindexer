@@ -5,7 +5,7 @@ use alloy::network::AnyRpcBlock;
 use alloy::{
     dyn_abi::{DynSolValue, EventExt},
     json_abi::Event,
-    primitives::{keccak256, Address, Bloom, B256, U256, U64},
+    primitives::{keccak256, Address, Bloom, B256, I256, U256, U64},
     rpc::types::{FilterSet, FilteredParams, Log, ValueOrArray},
 };
 use tracing::error;
@@ -97,6 +97,9 @@ pub fn parse_topic(input: &str) -> B256 {
                 B256::from(address.into_word())
             } else if let Ok(num) = U256::from_str(input) {
                 B256::from(num)
+            } else if let Ok(num) = I256::from_str(input) {
+                // signed indexed values (e.g. int24 ticks) are two's complement words
+                B256::from(num.into_raw())
             } else {
                 B256::from(keccak256(input))
             }
@@ -137,4 +140,20 @@ pub fn is_relevant_block(
 pub fn halved_block_number(to_block: U64, from_block: U64) -> U64 {
     let halved_range = (to_block - from_block) / U64::from(2);
     (from_block + halved_range).max(from_block + U64::from(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_topic_encodes_negative_integers_as_twos_complement() {
+        // int24 indexed tickLower of a Uniswap V3 Mint
+        assert_eq!(parse_topic("-1"), B256::repeat_byte(0xff));
+        assert_eq!(
+            parse_topic("-887220"),
+            B256::from(I256::from_str("-887220").unwrap().into_raw())
+        );
+        assert_eq!(parse_topic("887220"), B256::from(U256::from(887220u64)));
+    }
 }
