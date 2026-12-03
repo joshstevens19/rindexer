@@ -47,24 +47,43 @@ fn contains_call_pattern(value: &str) -> bool {
 /// Extracts variable names from a filter/condition expression string.
 /// For example, "from != to && value > 100" would return ["from", "to", "value"].
 /// Also handles $ prefix: "$from != $to" returns ["from", "to"].
+/// `@column` table references and quoted string literals are not event fields and are skipped.
 fn extract_filter_variables(expr: &str) -> Vec<String> {
     let mut variables = Vec::new();
     let mut current_word = String::new();
     let mut has_dollar_prefix = false;
+    let mut has_table_prefix = false;
+    let mut open_quote: Option<char> = None;
+    let mut escaped = false;
 
     // Keywords and operators to skip
     let keywords = ["true", "false", "null", "and", "or", "AND", "OR"];
 
     for c in expr.chars() {
-        if c == '$' && current_word.is_empty() {
+        if let Some(quote) = open_quote {
+            // Inside a quoted string literal, nothing is a variable
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                open_quote = None;
+            }
+        } else if (c == '\'' || c == '"') && current_word.is_empty() {
+            open_quote = Some(c);
+        } else if c == '$' && current_word.is_empty() {
             // Start of a $-prefixed variable
             has_dollar_prefix = true;
+        } else if c == '@' && current_word.is_empty() {
+            // Start of a @-prefixed table column reference
+            has_table_prefix = true;
         } else if c.is_alphanumeric() || c == '_' || c == '.' {
             current_word.push(c);
         } else if !current_word.is_empty() {
             // Check if it's a variable (starts with letter or underscore, not a keyword or number)
             let first_char = current_word.chars().next().unwrap();
-            if (first_char.is_alphabetic() || first_char == '_' || has_dollar_prefix)
+            if !has_table_prefix
+                && (first_char.is_alphabetic() || first_char == '_' || has_dollar_prefix)
                 && !keywords.contains(&current_word.as_str())
             {
                 // Get root variable name (before any dot)
@@ -76,13 +95,15 @@ fn extract_filter_variables(expr: &str) -> Vec<String> {
             }
             current_word.clear();
             has_dollar_prefix = false;
+            has_table_prefix = false;
         }
     }
 
     // Handle last word
     if !current_word.is_empty() {
         let first_char = current_word.chars().next().unwrap();
-        if (first_char.is_alphabetic() || first_char == '_' || has_dollar_prefix)
+        if !has_table_prefix
+            && (first_char.is_alphabetic() || first_char == '_' || has_dollar_prefix)
             && !keywords.contains(&current_word.as_str())
         {
             let root_name = current_word.split('.').next().unwrap_or(&current_word);
