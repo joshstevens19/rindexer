@@ -24,6 +24,16 @@ This will overwrite any custom logic you have written in the indexers folder so 
 rindexer codegen indexer
 ```
 
+If you only want to regenerate the handler for a single contract, pass the contract name. Every other
+contract's handler file is left untouched so your custom logic is safe:
+
+```bash
+rindexer codegen indexer RocketPoolETH
+```
+
+The name is matched against the contract `name` in your `rindexer.yaml` or the generated file name
+(for example `rocket_pool_eth`), case insensitively.
+
 To help understand the interfaces and ways rindexer handlers can be extended we will look at an example.
 
 Take this YAML file - All transfer events for reth on Ethereum between block 18600000 and 18718056 will be indexed.

@@ -278,11 +278,20 @@ pub enum CodegenSubcommands {
     ///
     /// You can use these as the foundations to build your advanced indexers.
     ///
+    /// Pass a contract name to only regenerate that contract's handler and leave
+    /// the custom logic you have written in your other indexers untouched.
+    ///
     /// This is not relevant for no-code projects.
     ///
     /// Example:
-    /// `rindexer codegen indexer`
-    Indexer,
+    /// `rindexer codegen indexer` or `rindexer codegen indexer RocketPoolETH`
+    Indexer {
+        /// optional - only regenerate the handler for this contract, accepts the
+        /// rindexer.yaml contract name or the generated file name
+        /// (e.g. RocketPoolETH or rocket_pool_eth)
+        #[clap(value_parser)]
+        contract_name: Option<String>,
+    },
 
     /// Generates the GraphQL queries from a GraphQL schema
     ///
