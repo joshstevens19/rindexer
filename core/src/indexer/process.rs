@@ -512,7 +512,7 @@ async fn live_indexing_for_contract_event_dependencies(
         let iteration_start = Instant::now();
 
         // A probe can fail the transport over between iterations. Suspend
-        // parent-hash validation before the next tip is compared against the
+        // reorg hash validation before the next tip is compared against the
         // window the previous endpoint built.
         if switch_watcher.switched(cached_provider.as_ref()) {
             if let Some(coordinator) = reorg_coordinator.as_ref() {
@@ -559,7 +559,7 @@ async fn live_indexing_for_contract_event_dependencies(
             );
         }
 
-        // Reorg detection: validate parent hash via coordinator
+        // Reorg detection: validate head and parent hashes via coordinator
         if let Some(coordinator) = reorg_coordinator.as_ref() {
             let log_prefix = format!("{} - {}", network, IndexingEventProgressStatus::live_log());
             let reorg_ctx = ReorgContext {

@@ -15,7 +15,7 @@
 //! `eth_getLogs` response cannot attest. Ranges HyperSync cannot serve (stream
 //! disconnected, wait timed out, query error) go to RPC exactly as without the flag, and
 //! `rindexer_hypersync_head_fallback_total` counts them. RPC still supplies the tip
-//! header, so parent-hash reorg detection and the bloom shortcut are unchanged. The
+//! header, so reorg hash validation and the bloom shortcut are unchanged. The
 //! RPC-backed shared tip-block cache is not used in this mode.
 
 use std::collections::HashMap;

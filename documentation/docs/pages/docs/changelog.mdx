@@ -5,6 +5,10 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: a negative number in `indexed_1`/`indexed_2`/`indexed_3` (e.g. an `int24` tick like `-887220`) is now encoded as a two's complement topic instead of being hashed, so the filter matches the events
+- fix: **a replaced head block is now detected as a reorg** — a different block at a height already in the reorg window, with the same parent, used to overwrite the stored hash and keep the replaced block's events. It now rolls back from the fork point, logged as `Head hash mismatch — reorg detected`. A head or parent hash mismatch from an inconsistent RPC response (e.g. load-balanced nodes disagreeing) is ignored when the re-fetched window is unchanged, logged as `{Head|Parent} hash mismatch from inconsistent RPC response - ignoring`. Log text change: the endpoint-switch suspend/resume logs now say `reorg hash validation` instead of `parent-hash`; update log-grep alerts matching the old text.
+- fix: a table `if`/`filter` condition with an `@column` table reference (e.g. `if: "$value > @balance"`) or a quoted string literal no longer fails manifest validation with "not found in event ABI"
+- fix: `filter_expression` and `conditions` comparing a zero or positive value against a negative number (e.g. `tick > -100`) no longer fail to evaluate and drop the event
 
 ### Features
 -------------------------------------------------
