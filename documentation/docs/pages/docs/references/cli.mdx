@@ -212,7 +212,7 @@ Options:
 Generates rust code based on rindexer.yaml or graphql queries. This will generate the code based on the command you run.
 
 ```bash
-Example: `rindexer codegen typings` or `rindexer codegen handlers` or `rindexer codegen graphql --endpoint=graphql_api` or `rindexer codegen rust-all`
+Example: `rindexer codegen typings` or `rindexer codegen indexer` or `rindexer codegen indexer RocketPoolETH` or `rindexer codegen graphql --endpoint=graphql_api` or `rindexer codegen rust-all`
 
 Usage: rindexer codegen [OPTIONS] <COMMAND>
 
@@ -230,6 +230,24 @@ Options:
   -h, --help
           Print help (see a summary with '-h')
 ```
+
+### indexer
+
+Generates the rindexer rust indexers handlers based on the rindexer.yaml file.
+
+```bash
+Usage: rindexer codegen indexer [CONTRACT_NAME]
+
+Arguments:
+  [CONTRACT_NAME]  optional - only regenerate the handler for this contract, accepts the rindexer.yaml
+                   contract name or the generated file name (e.g. RocketPoolETH or rocket_pool_eth)
+
+Options:
+  -h, --help  Print help
+```
+
+Without `CONTRACT_NAME` every contract handler is regenerated, which overwrites any custom logic you have
+written. Pass a contract name to regenerate only that contract's handler and leave the others untouched.
 
 ## delete
 

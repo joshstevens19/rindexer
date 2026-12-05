@@ -303,6 +303,61 @@ pub enum GenerateRindexerHandlersError {
 
     #[error("{0}")]
     CreateModFileError(#[from] CreateModFileError),
+
+    #[error(
+        "No contract found matching '{filter}' in the rindexer.yaml, available contracts: {available}"
+    )]
+    ContractNotFound { filter: String, available: String },
+}
+
+/// Outcome of a handler generation run.
+#[derive(Debug, Default)]
+pub struct GeneratedHandlersOutcome {
+    /// Snake_case handler file names that were (re)generated in this run, e.g.
+    /// `erc_20_filter`.
+    pub generated: Vec<String>,
+
+    /// Handler files referenced by `all_handlers.rs` that do not exist on disk.
+    /// Only populated when generating a subset of contracts, as `all_handlers.rs`
+    /// always registers every contract in the manifest.
+    pub missing_handlers: Vec<String>,
+}
+
+/// Normalises a contract name for comparison so matching is case and
+/// punctuation insensitive: `RocketPoolETH`, `rocketpooleth` and
+/// `rocket_pool_eth` all normalise to `rocketpooleth`.
+fn normalise_contract_name(name: &str) -> String {
+    name.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Every name a contract can be referred to by in `rindexer codegen indexer <name>`:
+/// the manifest name, the `Filter`-suffixed name filters are renamed to before
+/// their handler path is computed, and the snake_case handler file name of both.
+///
+/// Must be called after [`Contract::identify_and_modify_filter`] so the
+/// `Filter`-suffixed variant is included.
+fn contract_name_candidates(contract: &Contract) -> Vec<String> {
+    let mut candidates = vec![contract.name.clone(), camel_to_snake(&contract.name)];
+    let raw_name = contract.raw_name();
+    if raw_name != contract.name {
+        candidates.push(raw_name.clone());
+        candidates.push(camel_to_snake(&raw_name));
+    }
+    candidates
+}
+
+fn contract_matches_filter(filter: &str, contract: &Contract) -> bool {
+    let filter = normalise_contract_name(filter);
+    contract_name_candidates(contract)
+        .iter()
+        .any(|candidate| normalise_contract_name(candidate) == filter)
+}
+
+fn native_transfer_matches_filter(filter: &str) -> bool {
+    let filter = normalise_contract_name(filter);
+    [NATIVE_TRANSFER_CONTRACT_NAME, "native_transfers"]
+        .iter()
+        .any(|candidate| normalise_contract_name(candidate) == filter)
 }
 
 pub fn generate_rindexer_handlers(
@@ -310,6 +365,29 @@ pub fn generate_rindexer_handlers(
     manifest_location: &Path,
     format_after_generation: bool,
 ) -> Result<(), GenerateRindexerHandlersError> {
+    generate_rindexer_handlers_filtered(manifest, manifest_location, format_after_generation, None)
+        .map(|_| ())
+}
+
+/// Generates the rindexer rust indexers handlers based on the rindexer.yaml file.
+///
+/// When `contract_filter` is `Some`, only the handler file of the matching
+/// contract is (re)generated - every other contract's handler file, where your
+/// custom logic lives, is left untouched. Matching is case and punctuation
+/// insensitive against the manifest name, its `Filter` suffix variant and the
+/// generated snake_case file name (see [`contract_matches_filter`]); when
+/// nothing matches, [`GenerateRindexerHandlersError::ContractNotFound`] lists
+/// the available contracts.
+///
+/// `all_handlers.rs` is always rebuilt from the full manifest so every contract
+/// stays registered - contracts whose handler file is not on disk yet are
+/// reported in [`GeneratedHandlersOutcome::missing_handlers`].
+pub fn generate_rindexer_handlers_filtered(
+    manifest: Manifest,
+    manifest_location: &Path,
+    format_after_generation: bool,
+    contract_filter: Option<&str>,
+) -> Result<GeneratedHandlersOutcome, GenerateRindexerHandlersError> {
     let project_path = manifest_location.parent();
     match project_path {
         None => Err(GenerateRindexerHandlersError::ManifestLocationDoesNotHaveAParent),
@@ -340,14 +418,22 @@ pub fn generate_rindexer_handlers(
             );
 
             let indexer = manifest.to_indexer();
+            let indexer_name = camel_to_snake(&manifest.name);
+
+            let mut outcome = GeneratedHandlersOutcome::default();
+            let mut available_contracts = Vec::new();
+            let mut expected_handlers = Vec::new();
+            let mut matched = false;
 
             for mut contract in indexer.contracts {
                 let is_filter = contract.identify_and_modify_filter();
 
-                let indexer_name = camel_to_snake(&manifest.name);
                 let contract_name = camel_to_snake(&contract.name);
                 let handler_fn_name = format!("{contract_name}_handlers");
 
+                // `all_handlers.rs` is always built from the full manifest so a
+                // contract added to the yaml stays registered no matter which
+                // handler files this run regenerates.
                 handlers.insert_str(
                     0,
                     &format!(r#"use super::{indexer_name}::{contract_name}::{handler_fn_name};"#,),
@@ -357,25 +443,33 @@ pub fn generate_rindexer_handlers(
                     r#"{handler_fn_name}(manifest_path, &mut registry).await;"#
                 ));
 
-                let handler_path = format!("indexers/{indexer_name}/{contract_name}");
+                available_contracts.push(contract.raw_name());
+                expected_handlers.push(contract_name.clone());
 
-                write_file(
-                    &generate_file_location(&output, &handler_path),
-                    generate_event_handlers(
-                        project_path,
-                        &manifest.name,
-                        is_filter,
-                        &contract,
-                        &manifest.storage,
-                    )?
-                    .as_str(),
-                )?;
+                if contract_filter.is_none_or(|filter| contract_matches_filter(filter, &contract)) {
+                    matched = true;
+
+                    let handler_path = format!("indexers/{indexer_name}/{contract_name}");
+
+                    write_file(
+                        &generate_file_location(&output, &handler_path),
+                        generate_event_handlers(
+                            project_path,
+                            &manifest.name,
+                            is_filter,
+                            &contract,
+                            &manifest.storage,
+                        )?
+                        .as_str(),
+                    )?;
+
+                    outcome.generated.push(contract_name);
+                }
             }
 
             if manifest.native_transfers.enabled {
                 handlers.push_str("let mut trace_registry = TraceCallbackRegistry::new();");
 
-                let indexer_name = camel_to_snake(&manifest.name);
                 let contract_name = camel_to_snake(NATIVE_TRANSFER_CONTRACT_NAME);
                 let handler_fn_name = format!("{contract_name}_handlers");
 
@@ -388,13 +482,41 @@ pub fn generate_rindexer_handlers(
                     r#"{handler_fn_name}(manifest_path, &mut registry).await;"#
                 ));
 
-                let handler_path = format!("indexers/{indexer_name}/{contract_name}");
+                available_contracts.push(NATIVE_TRANSFER_CONTRACT_NAME.to_string());
+                expected_handlers.push(contract_name.clone());
 
-                write_file(
-                    &generate_file_location(&output, &handler_path),
-                    generate_trace_handlers(&indexer_name, &contract_name, &manifest.storage)?
-                        .as_str(),
-                )?;
+                if contract_filter.is_none_or(native_transfer_matches_filter) {
+                    matched = true;
+
+                    let handler_path = format!("indexers/{indexer_name}/{contract_name}");
+
+                    write_file(
+                        &generate_file_location(&output, &handler_path),
+                        generate_trace_handlers(&indexer_name, &contract_name, &manifest.storage)?
+                            .as_str(),
+                    )?;
+
+                    outcome.generated.push(contract_name);
+                }
+            }
+
+            // Fail before writing anything when the filter matches no contract,
+            // so a typo cannot leave a half generated project behind.
+            if let Some(filter) = contract_filter.filter(|_| !matched) {
+                return Err(GenerateRindexerHandlersError::ContractNotFound {
+                    filter: filter.to_string(),
+                    available: available_contracts.join(", "),
+                });
+            }
+
+            for handler_name in &expected_handlers {
+                let handler_file = generate_file_location(
+                    &output,
+                    &format!("indexers/{indexer_name}/{handler_name}"),
+                );
+                if !handler_file.exists() {
+                    outcome.missing_handlers.push(handler_name.clone());
+                }
             }
 
             handlers.push_str("registry");
@@ -408,7 +530,7 @@ pub fn generate_rindexer_handlers(
                 format_all_files_for_project(project_path);
             }
 
-            Ok(())
+            Ok(outcome)
         }
     }
 }
@@ -662,5 +784,206 @@ mod tests {
         let written = fs::read_to_string(dir.path().join("networks.rs"))
             .expect("networks.rs was not created");
         assert!(written.contains("ethereum"), "expected network name in generated file");
+    }
+
+    const TEST_ERC20_ABI: &str = r#"[
+      {
+        "type": "event",
+        "name": "Transfer",
+        "inputs": [
+          { "indexed": true, "name": "from", "type": "address" },
+          { "indexed": true, "name": "to", "type": "address" },
+          { "name": "value", "type": "uint256" }
+        ]
+      },
+      {
+        "type": "event",
+        "name": "Approval",
+        "inputs": [
+          { "indexed": true, "name": "owner", "type": "address" },
+          { "indexed": true, "name": "spender", "type": "address" },
+          { "name": "value", "type": "uint256" }
+        ]
+      }
+    ]"#;
+
+    const TEST_MANIFEST_YAML: &str = r#"
+name: TwoContracts
+project_type: rust
+networks:
+  - name: ethereum
+    chain_id: 1
+    rpc: http://localhost:8545
+contracts:
+  - name: RocketPoolETH
+    details:
+      - network: ethereum
+        address: "0x0000000000000000000000000000000000000001"
+    abi: ./abis/erc20.json
+    include_events:
+      - Transfer
+  - name: ERC20
+    details:
+      - network: ethereum
+        filter:
+          event_name: Transfer
+    abi: ./abis/erc20.json
+    include_events:
+      - Transfer
+"#;
+
+    /// Writes a minimal two contract rust project (one address contract, one
+    /// filter contract) and returns the manifest path.
+    fn write_test_project(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir.join("abis")).expect("abis dir created");
+        fs::write(dir.join("abis").join("erc20.json"), TEST_ERC20_ABI).expect("abi file written");
+
+        let manifest_path = dir.join(YAML_CONFIG_NAME);
+        fs::write(&manifest_path, TEST_MANIFEST_YAML).expect("manifest written");
+        manifest_path
+    }
+
+    fn test_indexer_dir(dir: &Path) -> PathBuf {
+        dir.join("src").join("rindexer_lib").join("indexers").join("two_contracts")
+    }
+
+    #[test]
+    fn contract_filter_matches_manifest_name_snake_case_and_filter_suffix() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manifest_path = write_test_project(dir.path());
+        let manifest = read_manifest(&manifest_path).expect("manifest reads");
+
+        let indexer = manifest.to_indexer();
+        let mut erc20 = indexer
+            .contracts
+            .iter()
+            .find(|contract| contract.name == "ERC20")
+            .expect("ERC20 contract present")
+            .clone();
+        assert!(erc20.identify_and_modify_filter());
+        assert_eq!(erc20.name, "ERC20Filter");
+
+        for filter in ["ERC20", "erc20", "ERC20Filter", "erc20filter", "erc_20_filter"] {
+            assert!(contract_matches_filter(filter, &erc20), "`{filter}` should match ERC20");
+        }
+        for filter in ["RocketPoolETH", "rocket_pool_eth"] {
+            assert!(!contract_matches_filter(filter, &erc20), "`{filter}` should not match ERC20");
+        }
+
+        let mut rocket_pool_eth = indexer
+            .contracts
+            .iter()
+            .find(|contract| contract.name == "RocketPoolETH")
+            .expect("RocketPoolETH contract present")
+            .clone();
+        assert!(!rocket_pool_eth.identify_and_modify_filter());
+
+        for filter in ["RocketPoolETH", "rocket_pool_eth", "rocketpooleth", "ROCKETPOOL-ETH"] {
+            assert!(
+                contract_matches_filter(filter, &rocket_pool_eth),
+                "`{filter}` should match RocketPoolETH"
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_handler_generation_only_rewrites_the_matching_contract() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manifest_path = write_test_project(dir.path());
+
+        let manifest = read_manifest(&manifest_path).expect("manifest reads");
+        let outcome = generate_rindexer_handlers_filtered(manifest, &manifest_path, false, None)
+            .expect("full generation");
+        assert_eq!(outcome.generated, vec!["rocket_pool_eth", "erc_20_filter"]);
+        assert!(outcome.missing_handlers.is_empty());
+
+        let indexer_dir = test_indexer_dir(dir.path());
+        let rocket_pool_eth_handler = indexer_dir.join("rocket_pool_eth.rs");
+        let erc20_handler = indexer_dir.join("erc_20_filter.rs");
+        assert!(rocket_pool_eth_handler.exists());
+        assert!(erc20_handler.exists());
+
+        // customise both handlers; regenerating one must not touch the other
+        let custom_logic = "// custom logic - must not be overwritten";
+        let custom_erc20_logic = "// custom erc20 logic - must be overwritten";
+        fs::write(&rocket_pool_eth_handler, custom_logic).expect("custom handler written");
+        fs::write(&erc20_handler, custom_erc20_logic).expect("custom handler written");
+
+        let manifest = read_manifest(&manifest_path).expect("manifest reads");
+        let outcome =
+            generate_rindexer_handlers_filtered(manifest, &manifest_path, false, Some("ERC20"))
+                .expect("filtered generation");
+
+        assert_eq!(outcome.generated, vec!["erc_20_filter"]);
+        assert!(outcome.missing_handlers.is_empty());
+        assert_eq!(
+            fs::read_to_string(&rocket_pool_eth_handler).expect("custom handler read"),
+            custom_logic,
+            "the untouched contract handler must keep its custom logic"
+        );
+        let erc20_content = fs::read_to_string(&erc20_handler).expect("erc20 handler read");
+        assert!(
+            erc20_content.contains("erc_20_filter_handlers"),
+            "the filtered contract handler must be regenerated"
+        );
+        assert!(
+            !erc20_content.contains(custom_erc20_logic),
+            "the filtered contract handler must lose its custom logic"
+        );
+
+        // all_handlers.rs is always rebuilt from the full manifest so both
+        // contracts stay registered
+        let all_handlers = fs::read_to_string(
+            dir.path().join("src").join("rindexer_lib").join("indexers").join("all_handlers.rs"),
+        )
+        .expect("all_handlers.rs read");
+        assert!(all_handlers.contains("rocket_pool_eth_handlers"));
+        assert!(all_handlers.contains("erc_20_filter_handlers"));
+    }
+
+    #[test]
+    fn filtered_handler_generation_reports_missing_sibling_handlers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manifest_path = write_test_project(dir.path());
+
+        let manifest = read_manifest(&manifest_path).expect("manifest reads");
+        let outcome =
+            generate_rindexer_handlers_filtered(manifest, &manifest_path, false, Some("ERC20"))
+                .expect("filtered generation");
+
+        assert_eq!(outcome.generated, vec!["erc_20_filter"]);
+        assert_eq!(
+            outcome.missing_handlers,
+            vec!["rocket_pool_eth"],
+            "the contract that was not generated must be reported as missing"
+        );
+
+        let all_handlers = fs::read_to_string(
+            dir.path().join("src").join("rindexer_lib").join("indexers").join("all_handlers.rs"),
+        )
+        .expect("all_handlers.rs read");
+        assert!(all_handlers.contains("rocket_pool_eth_handlers"));
+    }
+
+    #[test]
+    fn filtered_handler_generation_errors_when_no_contract_matches() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manifest_path = write_test_project(dir.path());
+
+        let manifest = read_manifest(&manifest_path).expect("manifest reads");
+        let error = generate_rindexer_handlers_filtered(
+            manifest,
+            &manifest_path,
+            false,
+            Some("DoesNotExist"),
+        )
+        .expect_err("unknown contract name should error");
+
+        let message = error.to_string();
+        assert!(message.contains("DoesNotExist"), "error should name the filter: {message}");
+        assert!(message.contains("RocketPoolETH"), "error should list contracts: {message}");
+        assert!(message.contains("ERC20"), "error should list contracts: {message}");
+
+        assert!(!dir.path().join("src").exists(), "a failed filter match must not write any files");
     }
 }

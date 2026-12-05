@@ -2,12 +2,12 @@ use std::path::PathBuf;
 
 use crate::{
     cli_interface::CodegenSubcommands,
-    console::{print_error_message, print_success_message},
+    console::{print_error_message, print_success_message, print_warn_message},
     rindexer_yaml::validate_rindexer_yaml_exist,
 };
 use rindexer::{
     format_all_files_for_project, generate_graphql_queries,
-    generator::build::{generate_rindexer_handlers, generate_rindexer_typings},
+    generator::build::{generate_rindexer_handlers_filtered, generate_rindexer_typings},
     manifest::{
         core::ProjectType,
         graphql::default_graphql_port,
@@ -55,13 +55,29 @@ pub async fn handle_codegen_command(
             format_all_files_for_project(project_path);
             print_success_message("Generated rindexer typings.");
         }
-        CodegenSubcommands::Indexer => {
-            generate_rindexer_handlers(manifest, &rindexer_yaml_path, true).map_err(|e| {
+        CodegenSubcommands::Indexer { contract_name } => {
+            let outcome = generate_rindexer_handlers_filtered(
+                manifest,
+                &rindexer_yaml_path,
+                true,
+                contract_name.as_deref(),
+            )
+            .map_err(|e| {
                 print_error_message(&format!("Failed to generate rindexer indexer handlers: {e}"));
                 e
             })?;
             format_all_files_for_project(project_path);
-            print_success_message("Generated rindexer indexer handlers.");
+            for missing_handler in &outcome.missing_handlers {
+                print_warn_message(&format!(
+                    "The handler for '{missing_handler}' does not exist yet, run `rindexer codegen indexer` without a contract name to generate it, until you do the project will not compile."
+                ));
+            }
+            match contract_name {
+                Some(contract_name) => print_success_message(&format!(
+                    "Generated rindexer indexer handler for {contract_name}."
+                )),
+                None => print_success_message("Generated rindexer indexer handlers."),
+            }
         }
         CodegenSubcommands::GraphQL { endpoint: _endpoint } => {
             unreachable!("This should not be reachable");
