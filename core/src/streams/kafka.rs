@@ -16,6 +16,7 @@ use thiserror::Error;
 use crate::manifest::stream::KafkaStreamConfig;
 #[cfg(not(windows))]
 use crate::streams::publish_with_retry;
+#[cfg(not(windows))]
 use crate::streams::STREAM_MESSAGE_ID_KEY;
 
 #[derive(Error, Debug)]
@@ -69,6 +70,7 @@ impl Kafka {
 
         #[cfg(windows)]
         {
+            let _ = config;
             panic!("Kafka is not supported on Windows")
         }
     }
