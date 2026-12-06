@@ -132,8 +132,9 @@ pub struct GenerateInternalFactoryEventTableNameParams {
 
 #[allow(clippy::manual_strip)]
 pub fn solidity_type_to_db_type(abi_type: &str) -> String {
-    let is_array = abi_type.ends_with("[]");
-    let base_type = abi_type.trim_end_matches("[]");
+    // covers dynamic `T[]` and fixed size `T[N]` arrays
+    let (base_type, is_array) =
+        abi_type.split_once('[').map_or((abi_type, false), |(base, _)| (base, true));
 
     // Handle tuple arrays as JSONB (both dynamic tuple[] and fixed-size tuple[N])
     // Arrays of tuples cannot be flattened into columns since array length varies
@@ -173,5 +174,21 @@ pub fn solidity_type_to_db_type(abi_type: &str) -> String {
         format!("{sql_type}[]")
     } else {
         sql_type.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solidity_type_to_db_type;
+
+    #[test]
+    fn fixed_size_arrays_map_to_array_columns() {
+        // e.g. Curve AddLiquidity(address,uint256[2],uint256[2],uint256,uint256)
+        assert_eq!(solidity_type_to_db_type("uint256[2]"), "VARCHAR(78)[]");
+        assert_eq!(solidity_type_to_db_type("uint8[3]"), "SMALLINT[]");
+        assert_eq!(solidity_type_to_db_type("address[2]"), "TEXT[]");
+        assert_eq!(solidity_type_to_db_type("bool[4]"), "BOOLEAN[]");
+        assert_eq!(solidity_type_to_db_type("uint256[]"), "VARCHAR(78)[]");
+        assert_eq!(solidity_type_to_db_type("uint256"), "VARCHAR(78)");
     }
 }
