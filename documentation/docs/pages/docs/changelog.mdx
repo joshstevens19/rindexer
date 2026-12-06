@@ -5,22 +5,38 @@
 
 ### Bug fixes
 -------------------------------------------------
+
+### Features
+-------------------------------------------------
+
+## Releases
+-------------------------------------------------
+
+all release branches are deployed through `release/VERSION_NUMBER` branches
+
+# 1.2.0 - 6th December 2026
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/1.2.0
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.0/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.0/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.0/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.0/rindexer_win32-amd64.zip
+
+### Bug fixes
+-------------------------------------------------
 - fix: event params with a fixed size array type (e.g. `uint256[2]` in Curve `AddLiquidity`) now get array columns in Postgres and ClickHouse. Before, `uint256[2]` got a scalar `VARCHAR(78)` column that the array value could not be written into, and `address[2]` panicked with `Unsupported type`
 - fix: `format_value` in chat `template_inline` no longer drops the leading zeros of the fraction (`1050000000000000000` with 18 decimals showed `1.50000000000000000` instead of `1.05`) and now formats amounts above the u64 range instead of printing the raw value
 - fix: stream and chat `conditions` with a single `=` (e.g. `"=1"`) or a bare value in an `||`/`&&` list (e.g. `"0xabc || 0xdef"`) now match as equality instead of failing to parse and dropping every event
 - fix: a negative number in `indexed_1`/`indexed_2`/`indexed_3` (e.g. an `int24` tick like `-887220`) is now encoded as a two's complement topic instead of being hashed, so the filter matches the events
 - fix: **a replaced head block is now detected as a reorg** — a different block at a height already in the reorg window, with the same parent, used to overwrite the stored hash and keep the replaced block's events. It now rolls back from the fork point, logged as `Head hash mismatch — reorg detected`. A head or parent hash mismatch from an inconsistent RPC response (e.g. load-balanced nodes disagreeing) is ignored when the re-fetched window is unchanged, logged as `{Head|Parent} hash mismatch from inconsistent RPC response - ignoring`. Log text change: the endpoint-switch suspend/resume logs now say `reorg hash validation` instead of `parent-hash`; update log-grep alerts matching the old text.
 - fix: a table `if`/`filter` condition with an `@column` table reference (e.g. `if: "$value > @balance"`) or a quoted string literal no longer fails manifest validation with "not found in event ABI"
+- fix: a `storage.csv.path` without a `./` prefix (e.g. `generated_csv`, `data/csv`, or an absolute path) no longer panics with `StripPrefixError` before `rindexer start` or `rindexer codegen` can run. A path that already starts with `./` is unchanged
 - fix: `filter_expression` and `conditions` comparing a zero or positive value against a negative number (e.g. `tick > -100`) no longer fail to evaluate and drop the event
 
 ### Features
 -------------------------------------------------
 - feat: `reorg_safe_distance: true` on HyperEVM (chain id `999`) and HyperEVM testnet (`998`) now defaults to 24 blocks instead of the 64-block fallback for unknown chains. HyperEVM blocks are secured by HyperBFT, which has one-block finality, so live indexing trails the head by 24 blocks instead of 64. The default RPC lag threshold and the default reorg block-hash window (twice the distance) on these chains are derived from the same value. A custom `reorg_safe_distance: <blocks>` still takes precedence.
-
-## Releases
--------------------------------------------------
-
-all release branches are deployed through `release/VERSION_NUMBER` branches
 
 # 1.1.0 - 27th November 2026
 
