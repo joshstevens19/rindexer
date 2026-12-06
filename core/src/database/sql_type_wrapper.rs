@@ -1209,8 +1209,9 @@ impl ToSql for EthereumSqlTypeWrapper {
 pub fn solidity_type_to_ethereum_sql_type_wrapper(
     abi_type: &str,
 ) -> Option<EthereumSqlTypeWrapper> {
-    let is_array = abi_type.ends_with("[]");
-    let base_type = abi_type.trim_end_matches("[]");
+    // covers dynamic `T[]` and fixed size `T[N]` arrays
+    let (base_type, is_array) =
+        abi_type.split_once('[').map_or((abi_type, false), |(base, _)| (base, true));
 
     match base_type {
         "string" => Some(if is_array {
@@ -2110,6 +2111,22 @@ mod tests {
             type_: type_.to_string(),
             components,
         }
+    }
+
+    #[test]
+    fn fixed_size_arrays_map_to_vec_wrappers() {
+        assert!(matches!(
+            solidity_type_to_ethereum_sql_type_wrapper("uint256[2]"),
+            Some(EthereumSqlTypeWrapper::VecU256(_))
+        ));
+        assert!(matches!(
+            solidity_type_to_ethereum_sql_type_wrapper("address[2]"),
+            Some(EthereumSqlTypeWrapper::VecAddress(_))
+        ));
+        assert!(matches!(
+            solidity_type_to_ethereum_sql_type_wrapper("bool[3]"),
+            Some(EthereumSqlTypeWrapper::VecBool(_))
+        ));
     }
 
     #[test]
