@@ -185,6 +185,7 @@ pub struct JsonRpcCachedProvider {
     client: RpcClient,
     cache: Mutex<Option<(Instant, Arc<AnyRpcBlock>)>>,
     is_zk_chain: bool,
+    network: String,
     pub chain: Chain,
     block_poll_frequency: Option<BlockPollFrequency>,
     address_filtering: Option<AddressFiltering>,
@@ -335,7 +336,7 @@ impl JsonRpcCachedProvider {
         }
 
         let start = Instant::now();
-        let network = self.chain.to_string();
+        let network = self.network.as_str();
 
         let result = self
             .provider
@@ -677,7 +678,7 @@ impl JsonRpcCachedProvider {
         event_filter: &RindexerEventFilter,
     ) -> Result<Vec<Log>, ProviderError> {
         let start = Instant::now();
-        let network = self.chain.to_string();
+        let network = self.network.as_str();
 
         let addresses = event_filter.contract_addresses().await;
 
@@ -852,6 +853,7 @@ impl JsonRpcCachedProvider {
             client,
             cache: Mutex::new(None),
             is_zk_chain,
+            network: chain_id.to_string(),
             chain,
             block_poll_frequency: None,
             address_filtering,
@@ -1629,6 +1631,7 @@ pub async fn create_client_with_shared_tip_logs(
         cache: Mutex::new(None),
         max_block_range,
         client,
+        network: network.to_string(),
         chain,
         is_zk_chain,
         block_poll_frequency,
@@ -2033,7 +2036,14 @@ mod tests {
 
     #[tokio::test]
     async fn mock_with_asserter_get_latest_block_caches_second_call() {
-        let (provider, asserter) = JsonRpcCachedProvider::mock_with_asserter(1);
+        let (mut provider, asserter) = JsonRpcCachedProvider::mock_with_asserter(1);
+        Arc::get_mut(&mut provider).unwrap().network = "configured-network".to_string();
+        let requests = crate::metrics::definitions::RPC_REQUESTS_TOTAL.with_label_values(&[
+            "configured-network",
+            "eth_getBlockByNumber",
+            "success",
+        ]);
+        let before = requests.get();
         let block = make_block(500);
         // Wrap in Some because get_block returns Option<AnyRpcBlock>
         asserter.push_success(&Some(&block));
@@ -2042,12 +2052,14 @@ mod tests {
         let first = provider.get_latest_block().await.unwrap();
         assert!(first.is_some());
         assert_eq!(first.unwrap().inner.number(), 500);
+        assert_eq!(requests.get(), before + 1.0);
 
         // Second call within the cache TTL (50ms) should return the cached block
         // without consuming another response from the asserter queue.
         let second = provider.get_latest_block().await.unwrap();
         assert!(second.is_some());
         assert_eq!(second.unwrap().inner.number(), 500);
+        assert_eq!(requests.get(), before + 1.0);
     }
 
     #[tokio::test]
