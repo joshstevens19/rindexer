@@ -8,9 +8,9 @@ use super::{
     helpers::{are_same_address, compare_ordered_values, string_to_i256, string_to_u256},
 };
 use alloy::primitives::U256;
-use rust_decimal::Decimal;
+use rust_decimal::{prelude::ToPrimitive, Decimal};
 use serde_json::Value as JsonValue;
-use std::str::FromStr;
+use std::{cmp::Ordering, str::FromStr};
 use thiserror::Error;
 
 /// The result of evaluating an arithmetic expression for computed columns.
@@ -390,6 +390,20 @@ fn is_negative_integer(s: &str) -> bool {
     string_to_i256(s).is_ok_and(|v| v.is_negative())
 }
 
+/// Orders an unsigned integer against a decimal without converting the integer to
+/// Decimal, which tops out near 7.9e28 while event values go up to U256::MAX.
+fn cmp_u256_with_decimal(left: &U256, right: &Decimal) -> Ordering {
+    if right.is_sign_negative() && !right.is_zero() {
+        return Ordering::Greater;
+    }
+    // Decimal::MAX fits in u128 so the whole part always converts
+    let whole = U256::from(right.trunc().abs().to_u128().unwrap_or(u128::MAX));
+    match left.cmp(&whole) {
+        Ordering::Equal if !right.fract().is_zero() => Ordering::Less,
+        ordering => ordering,
+    }
+}
+
 /// Helper to get kind from a string value (for literals)
 fn get_kind_from_str(s: &str) -> String {
     // Check if it looks like an address
@@ -455,6 +469,16 @@ fn evaluate_condition_with_table<'a>(
         (ArithmeticValue::Other { kind: lk, value: lv }, ArithmeticValue::Number(r)) => {
             // Left is non-numeric, right is numeric - compare as before
             compare_final_values(lk, lv, &condition.operator, &LiteralValue::Number(&r.to_string()))
+        }
+        (ArithmeticValue::Number(l), ArithmeticValue::Other { kind: rk, value: rv })
+            if rk == "fixed" =>
+        {
+            // Left is an integer, right is a decimal literal like 1.5
+            let right = Decimal::from_str(rv).map_err(|e| {
+                EvaluationError::ParseError(format!("Failed to parse RHS '{rv}' as Decimal: {e}"))
+            })?;
+            let ordering = cmp_u256_with_decimal(l, &right);
+            Ok(compare_ordered_values(&ordering, &condition.operator, &Ordering::Equal))
         }
         (ArithmeticValue::Number(l), ArithmeticValue::Other { kind: _rk, value: rv }) => {
             // Left is numeric, right is non-numeric
@@ -1165,6 +1189,22 @@ mod tests {
 
         let expr_ne = parse("price != 123.456").unwrap();
         assert!(evaluate(&expr_ne, &data).unwrap());
+    }
+
+    #[test]
+    fn test_compare_integer_against_fixed_point_literal() {
+        let data = json!({ "amount": "2" });
+        assert!(evaluate(&parse("amount > 1.5").unwrap(), &data).unwrap());
+        assert!(!evaluate(&parse("amount < 1.5").unwrap(), &data).unwrap());
+        assert!(evaluate(&parse("amount < 2.5").unwrap(), &data).unwrap());
+        assert!(evaluate(&parse("amount == 2.0").unwrap(), &data).unwrap());
+        assert!(evaluate(&parse("amount >= 2.00").unwrap(), &data).unwrap());
+        assert!(evaluate(&parse("amount > -0.5").unwrap(), &data).unwrap());
+
+        // amounts far above what Decimal can hold still compare
+        let data = json!({ "amount": "1000000000000000000000000000000000000" });
+        assert!(evaluate(&parse("amount > 0.5").unwrap(), &data).unwrap());
+        assert!(!evaluate(&parse("amount <= 99.99").unwrap(), &data).unwrap());
     }
 
     // --- Tests for Error Messages ---
