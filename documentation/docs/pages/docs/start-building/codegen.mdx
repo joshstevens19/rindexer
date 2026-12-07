@@ -107,5 +107,21 @@ You can regenerate the indexers folder by running the following command, please 
 any custom logic you have written if you run it on an existing project.
 
 ```bash
-rindexer codegen indexers
+rindexer codegen indexer
 ```
+
+To keep the custom logic you have written for your other contracts, pass a contract name and only that
+contract's handler will be regenerated, every other handler file is left untouched:
+
+```bash
+rindexer codegen indexer RocketPoolETH
+```
+
+The name is matched against the contract `name` in your `rindexer.yaml` or the generated file name
+(for example `rocket_pool_eth`), case insensitively. If it does not match any contract the command fails
+and lists the contracts it can see.
+
+`all_handlers.rs` is always regenerated for every contract in your `rindexer.yaml` so nothing silently
+stops being indexed. If you have added a contract that has never been generated before, run
+`rindexer codegen indexer <contract_name>` once to create its handler file - it only writes that
+contract's handler, so the custom logic in your other indexers is left untouched.
