@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use alloy::primitives::U64;
+use alloy::primitives::U256;
 use regex::Regex;
 use serde_json::Value;
 
@@ -73,17 +73,50 @@ impl Template {
     }
 
     fn format_value(&self, value: &str, decimals: u32) -> String {
-        match U64::from_str(value) {
-            Ok(v) => {
-                let divisor = U64::from(10).pow(U64::from(decimals));
-                let integer_part = v / divisor;
-                let fractional_part = v % divisor;
-                if fractional_part.is_zero() {
-                    return integer_part.to_string();
-                }
-                format!("{integer_part}.{fractional_part}")
-            }
-            Err(_) => value.to_string(),
+        let (Ok(v), Some(divisor)) =
+            (U256::from_str(value), U256::from(10).checked_pow(U256::from(decimals)))
+        else {
+            return value.to_string();
+        };
+        let integer_part = v / divisor;
+        let fractional_part = v % divisor;
+        if fractional_part.is_zero() {
+            return integer_part.to_string();
         }
+        let fraction =
+            format!("{:0>width$}", fractional_part.to_string(), width = decimals as usize);
+        format!("{integer_part}.{}", fraction.trim_end_matches('0'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn render(template: &str, data: Value) -> String {
+        Template::new(template.to_string()).parse_template_inline(&data)
+    }
+
+    #[test]
+    fn format_value_keeps_leading_zeros_of_the_fraction() {
+        let data = json!({ "value": "1050000000000000000" });
+        assert_eq!(render("{{format_value(value, 18)}}", data), "1.05");
+    }
+
+    #[test]
+    fn format_value_handles_amounts_above_u64() {
+        let data = json!({ "value": "20000000000000000000" });
+        assert_eq!(render("{{format_value(value, 18)}}", data), "20");
+
+        let data = json!({ "value": "123456789012345678901234" });
+        assert_eq!(render("{{format_value(value, 18)}}", data), "123456.789012345678901234");
+    }
+
+    #[test]
+    fn format_value_small_amounts() {
+        assert_eq!(render("{{format_value(value, 6)}}", json!({ "value": "1500000" })), "1.5");
+        assert_eq!(render("{{format_value(value, 6)}}", json!({ "value": "42" })), "0.000042");
+        assert_eq!(render("{{format_value(value, 0)}}", json!({ "value": "42" })), "42");
     }
 }

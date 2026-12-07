@@ -374,8 +374,9 @@ pub fn drop_tables_for_indexer_clickhouse(project_path: &Path, indexer: &Indexer
 
 #[allow(clippy::manual_strip)]
 pub fn solidity_type_to_clickhouse_type(abi_type: &str) -> String {
-    let is_array = abi_type.ends_with("[]");
-    let base_type = abi_type.trim_end_matches("[]");
+    // covers dynamic `T[]` and fixed size `T[N]` arrays
+    let (base_type, is_array) =
+        abi_type.split_once('[').map_or((abi_type, false), |(base, _)| (base, true));
 
     let sql_type = match base_type {
         "address" => "FixedString(42)",
@@ -431,5 +432,19 @@ pub fn solidity_type_to_clickhouse_type(abi_type: &str) -> String {
         format!("Array({})", sql_type)
     } else {
         sql_type.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solidity_type_to_clickhouse_type;
+
+    #[test]
+    fn fixed_size_arrays_map_to_array_columns() {
+        assert_eq!(solidity_type_to_clickhouse_type("uint256[2]"), "Array(UInt256)");
+        assert_eq!(solidity_type_to_clickhouse_type("uint8[3]"), "Array(UInt8)");
+        assert_eq!(solidity_type_to_clickhouse_type("address[2]"), "Array(FixedString(42))");
+        assert_eq!(solidity_type_to_clickhouse_type("uint8[]"), "Array(UInt8)");
+        assert_eq!(solidity_type_to_clickhouse_type("uint8"), "UInt8");
     }
 }

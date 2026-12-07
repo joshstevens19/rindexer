@@ -276,6 +276,9 @@ pub fn reorg_safe_distance_for_chain(chain_id: u64) -> u64 {
         43114 => 12,
         // Gnosis Chain (xDai) — POSDAO/AuRa consensus
         100 => 24,
+        // HyperEVM mainnet / testnet — secured by HyperBFT (HotStuff-based), one-block finality;
+        // ~1s small blocks, so 24 also leaves headroom for lagging RPC endpoints
+        999 | 998 => 24,
         // All other chains — conservative default
         _ => 64,
     }
@@ -335,7 +338,9 @@ mod tests {
         assert_eq!(reorg_safe_distance_for_chain(56), 24); // BNB
         assert_eq!(reorg_safe_distance_for_chain(43114), 12); // Avalanche
         assert_eq!(reorg_safe_distance_for_chain(100), 24); // Gnosis
-        assert_eq!(reorg_safe_distance_for_chain(999), 64); // Unknown chain
+        assert_eq!(reorg_safe_distance_for_chain(999), 24); // HyperEVM
+        assert_eq!(reorg_safe_distance_for_chain(998), 24); // HyperEVM testnet
+        assert_eq!(reorg_safe_distance_for_chain(123_456), 64); // Unknown chain
     }
 
     // ======================================================================
@@ -386,7 +391,7 @@ mod tests {
         let rsd = ReorgSafeDistance::Enabled(true);
         assert_eq!(rsd.resolve(137), Some(200)); // Polygon default
         assert_eq!(rsd.resolve(1), Some(20)); // Ethereum default
-        assert_eq!(rsd.resolve(999), Some(64)); // Unknown chain fallback
+        assert_eq!(rsd.resolve(123_456), Some(64)); // Unknown chain fallback
     }
 
     #[test]
