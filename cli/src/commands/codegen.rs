@@ -69,7 +69,7 @@ pub async fn handle_codegen_command(
             format_all_files_for_project(project_path);
             for missing_handler in &outcome.missing_handlers {
                 print_warn_message(&format!(
-                    "The handler for '{missing_handler}' does not exist yet, run `rindexer codegen indexer` without a contract name to generate it, until you do the project will not compile."
+                    "The handler for '{missing_handler}' does not exist yet, run `rindexer codegen indexer {missing_handler}` to generate it, until you do the project will not compile."
                 ));
             }
             match contract_name {
