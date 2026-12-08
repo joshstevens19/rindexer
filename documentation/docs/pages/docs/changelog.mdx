@@ -5,17 +5,32 @@
 
 ### Bug fixes
 -------------------------------------------------
+
+### Features
+-------------------------------------------------
+
+## Releases
+-------------------------------------------------
+
+all release branches are deployed through `release/VERSION_NUMBER` branches
+
+# 1.2.1 - 8th December 2026
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/1.2.1
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.1/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.1/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.1/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.1/rindexer_win32-amd64.zip
+
+### Bug fixes
+-------------------------------------------------
 - fix: filter conditions comparing an integer value with a decimal literal like `$value > 0.5` no longer fail with a parse error
 
 ### Features
 -------------------------------------------------
 - feat: GitHub releases now include that version's changelog section.
 - feat: **Single-contract indexer codegen** — `rindexer codegen indexer <contract_name>` now regenerates only that contract's handler file, so the custom logic you have written in your other indexers is no longer overwritten when you add a contract. The name is matched case insensitively against the contract `name` in `rindexer.yaml` (including its `Filter` suffix) or the generated snake_case file name, and an unknown name fails with the list of available contracts. Omitting the argument keeps the existing generate-all behaviour, and `all_handlers.rs` is still rebuilt from the full manifest so nothing stops being indexed — the CLI warns when another contract's handler file does not exist yet ([#101](https://github.com/joshstevens19/rindexer/issues/101)).
-
-## Releases
--------------------------------------------------
-
-all release branches are deployed through `release/VERSION_NUMBER` branches
 
 # 1.2.0 - 6th December 2026
 
