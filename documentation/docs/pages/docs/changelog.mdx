@@ -9,6 +9,7 @@
 
 ### Features
 -------------------------------------------------
+- feat: GitHub releases now include that version's changelog section.
 - feat: **Single-contract indexer codegen** — `rindexer codegen indexer <contract_name>` now regenerates only that contract's handler file, so the custom logic you have written in your other indexers is no longer overwritten when you add a contract. The name is matched case insensitively against the contract `name` in `rindexer.yaml` (including its `Filter` suffix) or the generated snake_case file name, and an unknown name fails with the list of available contracts. Omitting the argument keeps the existing generate-all behaviour, and `all_handlers.rs` is still rebuilt from the full manifest so nothing stops being indexed — the CLI warns when another contract's handler file does not exist yet ([#101](https://github.com/joshstevens19/rindexer/issues/101)).
 
 ## Releases
