@@ -8,7 +8,7 @@ use super::{
     helpers::{are_same_address, compare_ordered_values, string_to_i256, string_to_u256},
 };
 use alloy::primitives::U256;
-use rust_decimal::{prelude::ToPrimitive, Decimal};
+use rust_decimal::Decimal;
 use serde_json::Value as JsonValue;
 use std::{cmp::Ordering, str::FromStr};
 use thiserror::Error;
@@ -390,18 +390,41 @@ fn is_negative_integer(s: &str) -> bool {
     string_to_i256(s).is_ok_and(|v| v.is_negative())
 }
 
-/// Orders an unsigned integer against a decimal without converting the integer to
-/// Decimal, which tops out near 7.9e28 while event values go up to U256::MAX.
-fn cmp_u256_with_decimal(left: &U256, right: &Decimal) -> Ordering {
-    if right.is_sign_negative() && !right.is_zero() {
-        return Ordering::Greater;
+/// Orders an unsigned integer against a decimal literal like "1.5" straight from its
+/// digits. Going through Decimal would round past 28 significant digits and fail
+/// above Decimal::MAX while event values go up to U256::MAX.
+fn cmp_u256_with_decimal_str(left: &U256, literal: &str) -> Result<Ordering, EvaluationError> {
+    let parse_err =
+        || EvaluationError::ParseError(format!("Failed to parse RHS '{literal}' as a decimal"));
+    let (negative, body) = match literal.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, literal.strip_prefix('+').unwrap_or(literal)),
+    };
+    let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(parse_err());
     }
-    // Decimal::MAX fits in u128 so the whole part always converts
-    let whole = U256::from(right.trunc().abs().to_u128().unwrap_or(u128::MAX));
-    match left.cmp(&whole) {
-        Ordering::Equal if !right.fract().is_zero() => Ordering::Less,
+    let whole = whole.trim_start_matches('0');
+    let has_fraction = fraction.bytes().any(|b| b != b'0');
+    if negative && (!whole.is_empty() || has_fraction) {
+        return Ok(Ordering::Greater);
+    }
+    let whole = if whole.is_empty() {
+        U256::ZERO
+    } else {
+        match U256::from_str_radix(whole, 10) {
+            Ok(v) => v,
+            // only digits are left so this is an overflow past U256::MAX
+            Err(_) => return Ok(Ordering::Less),
+        }
+    };
+    Ok(match left.cmp(&whole) {
+        Ordering::Equal if has_fraction => Ordering::Less,
         ordering => ordering,
-    }
+    })
 }
 
 /// Helper to get kind from a string value (for literals)
@@ -474,10 +497,7 @@ fn evaluate_condition_with_table<'a>(
             if rk == "fixed" =>
         {
             // Left is an integer, right is a decimal literal like 1.5
-            let right = Decimal::from_str(rv).map_err(|e| {
-                EvaluationError::ParseError(format!("Failed to parse RHS '{rv}' as Decimal: {e}"))
-            })?;
-            let ordering = cmp_u256_with_decimal(l, &right);
+            let ordering = cmp_u256_with_decimal_str(l, rv)?;
             Ok(compare_ordered_values(&ordering, &condition.operator, &Ordering::Equal))
         }
         (ArithmeticValue::Number(l), ArithmeticValue::Other { kind: _rk, value: rv }) => {
@@ -1205,6 +1225,20 @@ mod tests {
         let data = json!({ "amount": "1000000000000000000000000000000000000" });
         assert!(evaluate(&parse("amount > 0.5").unwrap(), &data).unwrap());
         assert!(!evaluate(&parse("amount <= 99.99").unwrap(), &data).unwrap());
+
+        // a tiny fraction on a big whole part is not rounded away
+        let data = json!({ "amount": "12345678901234567890" });
+        let lit = "12345678901234567890.0000000000000000001";
+        assert!(!evaluate(&parse(&format!("amount == {lit}")).unwrap(), &data).unwrap());
+        assert!(evaluate(&parse(&format!("amount < {lit}")).unwrap(), &data).unwrap());
+
+        // literals above Decimal::MAX and above U256::MAX
+        let data = json!({ "amount": "100000000000000000000000000001" });
+        assert!(
+            evaluate(&parse("amount > 100000000000000000000000000000.5").unwrap(), &data).unwrap()
+        );
+        let above_u256 = format!("{}0.5", U256::MAX);
+        assert!(evaluate(&parse(&format!("amount < {above_u256}")).unwrap(), &data).unwrap());
     }
 
     // --- Tests for Error Messages ---
