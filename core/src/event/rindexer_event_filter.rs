@@ -134,6 +134,10 @@ impl FactoryFilter {
 }
 
 #[derive(Debug, Clone)]
+// FactoryFilter carries the factory metadata and DB clients, so it is a few
+// hundred bytes larger than the address/filter variants. The indirection of
+// boxing it is not worth it for these short-lived filter values.
+#[allow(clippy::large_enum_variant)]
 pub enum RindexerEventFilter {
     Address(SimpleEventFilter),
     Filter(SimpleEventFilter),

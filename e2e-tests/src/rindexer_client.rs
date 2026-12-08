@@ -237,6 +237,9 @@ impl RindexerInstance {
         if let Some(mut child) = self.process.take() {
             info!("Stopping rindexer instance");
 
+            // Only used by the unix-only kill logic below; gate it so
+            // `cargo clippy --all-targets -- -D warnings` passes on Windows too.
+            #[cfg(unix)]
             let pid = child.id();
 
             // Collect child PIDs before killing the parent, so we can clean up
