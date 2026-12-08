@@ -303,6 +303,7 @@ jobs:
       github.ref == 'refs/heads/master' &&
       github.event_name == 'push'
     steps:
+      # This commit is the squash-merge of release/VERSION, which holds the changelog.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -326,6 +327,18 @@ jobs:
         with:
           path: ./release-artifacts
 
+      - name: Write release notes
+        if: steps.check_release.outputs.is_release == 'true'
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python3 .github/scripts/extract-changelog.py \
+            --release-body \
+            "$VERSION_NAME" \
+            documentation/docs/pages/docs/changelog.mdx \
+            > release-notes.md
+
       - name: Create GitHub Release
         if: steps.check_release.outputs.is_release == 'true'
         uses: actions/create-release@v1
@@ -336,17 +349,7 @@ jobs:
           release_name: Release v${{ env.VERSION_NAME }}
           draft: false
           prerelease: false
-          body: |
-            Release v${{ env.VERSION_NAME }}
-
-            ## Installation
-            ```bash
-            # Latest version
-            curl -L https://rindexer.xyz/install.sh | bash
-
-            # Specific version
-            curl -L https://rindexer.xyz/install.sh | bash -s -- --version ${{ env.VERSION_NAME }}
-            ```
+          body_path: release-notes.md
         continue-on-error: true
 
       - name: Upload Release Assets
