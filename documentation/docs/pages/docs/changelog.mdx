@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: csv storage now actually serializes writes to the same file — the writer lock was never acquired, so concurrent `append`/`append_bulk` calls could interleave rows
 
 ### Features
 -------------------------------------------------
