@@ -26,7 +26,7 @@ impl AsyncCsvAppender {
         let path = Arc::clone(&self.path);
 
         tokio::task::spawn_blocking(move || {
-            let _guard = lock.lock();
+            let _guard = lock.blocking_lock();
             let file = File::options().create(true).append(true).open(path)?;
             let mut writer = Writer::from_writer(file);
 
@@ -43,7 +43,7 @@ impl AsyncCsvAppender {
         let path = Arc::clone(&self.path);
 
         tokio::task::spawn_blocking(move || {
-            let _guard = lock.lock();
+            let _guard = lock.blocking_lock();
             let file = File::options().create(true).append(true).open(&path)?;
             let mut writer = Writer::from_writer(file);
 
@@ -62,7 +62,7 @@ impl AsyncCsvAppender {
         let path = Arc::clone(&self.path);
 
         tokio::task::spawn_blocking(move || {
-            let _guard = lock.lock();
+            let _guard = lock.blocking_lock();
             // Create parent directories if they don't exist
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).expect("Failed to create directory");
@@ -105,5 +105,28 @@ impl AsyncCsvReader {
         })
         .await
         .expect("Failed to run CSV read operation")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn append_waits_for_the_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.csv");
+        let appender = AsyncCsvAppender::new(path.to_str().unwrap());
+
+        let guard = appender.writer_lock.lock().await;
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(300), appender.append(vec!["a".into()]))
+                .await;
+        assert!(blocked.is_err(), "append wrote to the file while the writer lock was held");
+        drop(guard);
+
+        appender.append_bulk(vec![vec!["b".into()]]).await.unwrap();
     }
 }
