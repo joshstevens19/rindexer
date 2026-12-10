@@ -15,8 +15,8 @@ use rust_decimal::Decimal;
 use tokio::{task, time::timeout};
 pub use tokio_postgres::types::{ToSql, Type as PgType};
 use tokio_postgres::{
-    binary_copy::BinaryCopyInWriter, config::SslMode, Config, CopyInSink, Error as PgError, Row,
-    Statement, ToStatement, Transaction as PgTransaction,
+    binary_copy::BinaryCopyInWriter, config::SslMode, error::SqlState, Config, CopyInSink,
+    Error as PgError, Row, Statement, ToStatement, Transaction as PgTransaction,
 };
 use tracing::error;
 
@@ -129,7 +129,31 @@ pub struct PostgresClient {
 
 impl PostgresClient {
     pub async fn new() -> Result<Self, PostgresConnectionError> {
-        async fn _new(disable_ssl: bool) -> Result<PostgresClient, PostgresConnectionError> {
+        Self::connect(true, &mut false).await
+    }
+
+    /// Whether the server behind `DATABASE_URL` is up, like `pg_isready`: it accepts a connection
+    /// (same settings as [`PostgresClient::new`]), or rejects it with a server error such as a bad
+    /// password, so callers fail fast on that error instead of waiting. Failures are not logged,
+    /// so this can poll a database that is still starting up.
+    pub async fn is_ready() -> bool {
+        let mut server_answered = false;
+        match timeout(Duration::from_secs(10), Self::connect(false, &mut server_answered)).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(_)) => server_answered,
+            Err(_) => false,
+        }
+    }
+
+    async fn connect(
+        log_errors: bool,
+        server_answered: &mut bool,
+    ) -> Result<Self, PostgresConnectionError> {
+        async fn _new(
+            disable_ssl: bool,
+            log_errors: bool,
+            server_answered: &mut bool,
+        ) -> Result<PostgresClient, PostgresConnectionError> {
             let connection_str = connection_string()?;
             let mut config: Config = connection_str
                 .parse()
@@ -163,15 +187,24 @@ impl PostgresClient {
                 {
                     Ok(Ok((client, connection))) => (client, connection),
                     Ok(Err(e)) => {
+                        // "the database system is starting up" means keep waiting, like pg_isready.
+                        // Recorded before the ssl fallback so a reply to the TLS attempt is kept.
+                        *server_answered |= e
+                            .as_db_error()
+                            .is_some_and(|db| db.code() != &SqlState::CANNOT_CONNECT_NOW);
                         // retry without ssl if ssl has been attempted and failed
                         if !disable_ssl && config.get_ssl_mode() == SslMode::Prefer {
-                            return Box::pin(_new(true)).await;
+                            return Box::pin(_new(true, log_errors, server_answered)).await;
                         }
-                        error!("Error connecting to database: {}", e);
+                        if log_errors {
+                            error!("Error connecting to database: {}", e);
+                        }
                         return Err(PostgresConnectionError::CanNotConnectToDatabase);
                     }
                     Err(e) => {
-                        error!("Timeout connecting to database: {}", e);
+                        if log_errors {
+                            error!("Timeout connecting to database: {}", e);
+                        }
                         return Err(PostgresConnectionError::CanNotConnectToDatabase);
                     }
                 };
@@ -203,7 +236,7 @@ impl PostgresClient {
             Ok(PostgresClient { pool })
         }
 
-        _new(false).await
+        _new(false, log_errors, server_answered).await
     }
 
     pub async fn from_connection(
@@ -823,4 +856,54 @@ pub(crate) async fn copy_in_via_transaction(
         transaction.copy_in(&stmt).await.map_err(PostgresError::PgError)?;
 
     write_binary_copy_rows(sink, column_types, data).await
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    /// Fake server that declines TLS and rejects every login with `sqlstate`.
+    async fn rejecting_server(sqlstate: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    loop {
+                        let len = socket.read_i32().await? as usize;
+                        let mut body = vec![0; len - 4];
+                        socket.read_exact(&mut body).await?;
+                        if body[..4] != 80877103i32.to_be_bytes() {
+                            break; // startup message, not an SSLRequest
+                        }
+                        socket.write_all(b"N").await?;
+                    }
+                    let fields = format!("SFATAL\0C{sqlstate}\0Mrejected by test server\0\0");
+                    let mut msg = vec![b'E'];
+                    msg.extend((fields.len() as i32 + 4).to_be_bytes());
+                    msg.extend(fields.as_bytes());
+                    socket.write_all(&msg).await
+                });
+            }
+        });
+        format!("postgresql://postgres:postgres@{addr}/postgres")
+    }
+
+    #[tokio::test]
+    async fn is_ready_treats_server_rejections_like_pg_isready() {
+        let _guard = TEST_DATABASE_URL_LOCK.lock().await;
+
+        // "the database system is starting up": keep waiting.
+        env::set_var("DATABASE_URL", rejecting_server("57P03").await);
+        assert!(!PostgresClient::is_ready().await);
+
+        // Up but refusing the login: ready, so startup reports the real error.
+        env::set_var("DATABASE_URL", rejecting_server("28P01").await);
+        assert!(PostgresClient::is_ready().await);
+    }
 }

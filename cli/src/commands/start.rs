@@ -20,22 +20,17 @@ use crate::{
     rindexer_yaml::validate_rindexer_yaml_exist,
 };
 
-fn check_postgres_connection(conn_str: &str, max_retries: u32) -> Result<(), String> {
+async fn check_postgres_connection(max_retries: u32) -> Result<(), String> {
     let mut retries = 0;
 
     while retries < max_retries {
-        let status = Command::new("pg_isready").args(["-d", conn_str]).output().map_err(|e| {
-            let error = format!("Failed to check Postgres status: {e}");
-            rindexer_error!(error);
-            error
-        })?;
-
-        if status.status.success() {
+        // Probe with rindexer's own client so the host does not need `pg_isready` (#230).
+        if PostgresClient::is_ready().await {
             return Ok(());
         }
 
         retries += 1;
-        thread::sleep(Duration::from_millis(500));
+        tokio::time::sleep(Duration::from_millis(500)).await;
         rindexer_info!(
             "Waiting for Postgres to become available this may take a few attempts... attempt: {}",
             retries
@@ -45,7 +40,10 @@ fn check_postgres_connection(conn_str: &str, max_retries: u32) -> Result<(), Str
     Err("Postgres did not become available within the given retries.".into())
 }
 
-fn check_docker_compose_status(project_path: &PathBuf, max_retries: u32) -> Result<(), String> {
+async fn check_docker_compose_status(
+    project_path: &PathBuf,
+    max_retries: u32,
+) -> Result<(), String> {
     let mut retries = 0;
 
     while retries < max_retries {
@@ -64,8 +62,8 @@ fn check_docker_compose_status(project_path: &PathBuf, max_retries: u32) -> Resu
             if !output.contains("Exit") && output.contains("Up") {
                 rindexer_info!("All containers are up and running.");
 
-                return if let Ok(conn_str) = env::var("DATABASE_URL") {
-                    check_postgres_connection(&conn_str, max_retries).map_err(|e| {
+                return if env::var("DATABASE_URL").is_ok() {
+                    check_postgres_connection(max_retries).await.map_err(|e| {
                         let error = format!("Failed to connect to PostgresSQL: {e}");
                         rindexer_error!(error);
                         error
@@ -82,7 +80,7 @@ fn check_docker_compose_status(project_path: &PathBuf, max_retries: u32) -> Resu
         }
 
         retries += 1;
-        thread::sleep(Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_millis(200)).await;
         rindexer_info!("Waiting for docker compose containers to start...");
     }
 
@@ -373,7 +371,7 @@ async fn handle_clickhouse_schema_sync(
     Ok(true)
 }
 
-fn start_docker_compose(project_path: &PathBuf) -> Result<(), String> {
+async fn start_docker_compose(project_path: &PathBuf) -> Result<(), String> {
     if !project_path.exists() {
         return Err(format!("Project path does not exist: {project_path:?}"));
     }
@@ -398,7 +396,7 @@ fn start_docker_compose(project_path: &PathBuf) -> Result<(), String> {
 
     rindexer_info!("Docker starting up the postgres container..");
 
-    check_docker_compose_status(project_path, 200)
+    check_docker_compose_status(project_path, 200).await
 }
 
 /// When `--watch` is enabled, the outer process acts as a restart loop.
@@ -474,7 +472,7 @@ pub async fn start(
                 );
             }
 
-            match start_docker_compose(&project_path) {
+            match start_docker_compose(&project_path).await {
                 Ok(_) => {
                     rindexer_info!("Docker postgres containers started up successfully");
                 }
@@ -621,4 +619,24 @@ pub async fn start(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Mutates process env (PATH, DATABASE_URL); relies on nextest's process-per-test isolation.
+    #[tokio::test]
+    async fn postgres_wait_does_not_need_host_tools() {
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        env::set_var("PATH", "");
+        env::set_var(
+            "DATABASE_URL",
+            format!("postgresql://postgres:postgres@{closed_port}/postgres"),
+        );
+
+        let err = check_postgres_connection(2).await.unwrap_err();
+
+        assert_eq!(err, "Postgres did not become available within the given retries.");
+    }
 }
