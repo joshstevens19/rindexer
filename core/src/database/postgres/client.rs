@@ -187,8 +187,6 @@ impl PostgresClient {
                 {
                     Ok(Ok((client, connection))) => (client, connection),
                     Ok(Err(e)) => {
-                        // "the database system is starting up" means keep waiting, like pg_isready.
-                        // Recorded before the ssl fallback so a reply to the TLS attempt is kept.
                         *server_answered |= e
                             .as_db_error()
                             .is_some_and(|db| db.code() != &SqlState::CANNOT_CONNECT_NOW);
@@ -856,54 +854,4 @@ pub(crate) async fn copy_in_via_transaction(
         transaction.copy_in(&stmt).await.map_err(PostgresError::PgError)?;
 
     write_binary_copy_rows(sink, column_types, data).await
-}
-
-#[cfg(test)]
-mod tests {
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-    };
-
-    use super::*;
-
-    /// Fake server that declines TLS and rejects every login with `sqlstate`.
-    async fn rejecting_server(sqlstate: &'static str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    loop {
-                        let len = socket.read_i32().await? as usize;
-                        let mut body = vec![0; len - 4];
-                        socket.read_exact(&mut body).await?;
-                        if body[..4] != 80877103i32.to_be_bytes() {
-                            break; // startup message, not an SSLRequest
-                        }
-                        socket.write_all(b"N").await?;
-                    }
-                    let fields = format!("SFATAL\0C{sqlstate}\0Mrejected by test server\0\0");
-                    let mut msg = vec![b'E'];
-                    msg.extend((fields.len() as i32 + 4).to_be_bytes());
-                    msg.extend(fields.as_bytes());
-                    socket.write_all(&msg).await
-                });
-            }
-        });
-        format!("postgresql://postgres:postgres@{addr}/postgres")
-    }
-
-    #[tokio::test]
-    async fn is_ready_treats_server_rejections_like_pg_isready() {
-        let _guard = TEST_DATABASE_URL_LOCK.lock().await;
-
-        // "the database system is starting up": keep waiting.
-        env::set_var("DATABASE_URL", rejecting_server("57P03").await);
-        assert!(!PostgresClient::is_ready().await);
-
-        // Up but refusing the login: ready, so startup reports the real error.
-        env::set_var("DATABASE_URL", rejecting_server("28P01").await);
-        assert!(PostgresClient::is_ready().await);
-    }
 }

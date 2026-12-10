@@ -24,7 +24,6 @@ async fn check_postgres_connection(max_retries: u32) -> Result<(), String> {
     let mut retries = 0;
 
     while retries < max_retries {
-        // Probe with rindexer's own client so the host does not need `pg_isready` (#230).
         if PostgresClient::is_ready().await {
             return Ok(());
         }
@@ -625,7 +624,6 @@ pub async fn start(
 mod tests {
     use super::*;
 
-    // Mutates process env (PATH, DATABASE_URL); relies on nextest's process-per-test isolation.
     #[tokio::test]
     async fn postgres_wait_does_not_need_host_tools() {
         let closed_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
