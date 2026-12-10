@@ -622,6 +622,11 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
     use super::*;
 
     #[tokio::test]
@@ -636,5 +641,24 @@ mod tests {
         let err = check_postgres_connection(2).await.unwrap_err();
 
         assert_eq!(err, "Postgres did not become available within the given retries.");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut startup = vec![0; socket.read_i32().await? as usize - 4];
+            socket.read_exact(&mut startup).await?;
+            let fields = b"SFATAL\0C28P01\0Mpassword authentication failed\0\0";
+            let mut msg = vec![b'E'];
+            msg.extend((fields.len() as i32 + 4).to_be_bytes());
+            msg.extend(fields);
+            socket.write_all(&msg).await
+        });
+        env::set_var(
+            "DATABASE_URL",
+            format!("postgresql://postgres:postgres@{addr}/postgres?sslmode=disable"),
+        );
+
+        assert_eq!(check_postgres_connection(2).await, Ok(()));
     }
 }

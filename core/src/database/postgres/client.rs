@@ -138,7 +138,7 @@ impl PostgresClient {
     /// so this can poll a database that is still starting up.
     pub async fn is_ready() -> bool {
         let mut server_answered = false;
-        match timeout(Duration::from_secs(10), Self::connect(false, &mut server_answered)).await {
+        match timeout(Duration::from_secs(3), Self::connect(false, &mut server_answered)).await {
             Ok(Ok(_)) => true,
             Ok(Err(_)) => server_answered,
             Err(_) => false,
