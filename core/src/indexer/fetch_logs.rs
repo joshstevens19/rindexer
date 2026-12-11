@@ -2379,6 +2379,16 @@ mod tests {
         ))
     }
 
+    fn rpc_error(code: i64, message: &str) -> ProviderError {
+        ProviderError::RequestFailed(alloy::transports::RpcError::ErrorResp(
+            alloy::rpc::json_rpc::ErrorPayload {
+                code,
+                message: message.to_string().into(),
+                data: None,
+            },
+        ))
+    }
+
     #[derive(Debug)]
     struct RecordingLiveProvider {
         inner: MockChainProvider,
@@ -2397,6 +2407,10 @@ mod tests {
         block_batch_count: Arc<AtomicUsize>,
         // Lowest block whose logs this node still serves; `eth_getLogs` below it answers 4444.
         history_floor: Option<u64>,
+        // Answers to `eth_getLogs`, one per request, before the node serves it normally.
+        scripted_logs_errors: StdMutex<VecDeque<ProviderError>>,
+        // When each `eth_getLogs` arrived, on the tokio clock (paused in most tests).
+        request_times: StdMutex<Vec<Instant>>,
     }
 
     impl RecordingLiveProvider {
@@ -2417,7 +2431,22 @@ mod tests {
                 head_polls: AtomicUsize::new(0),
                 block_batch_count: Arc::new(AtomicUsize::new(0)),
                 history_floor: None,
+                scripted_logs_errors: StdMutex::new(VecDeque::new()),
+                request_times: StdMutex::new(Vec::new()),
             }
+        }
+
+        /// Fails the next `eth_getLogs` requests with `errors`, in order.
+        fn with_logs_errors(self, errors: impl IntoIterator<Item = ProviderError>) -> Self {
+            self.scripted_logs_errors
+                .lock()
+                .expect("scripted errors mutex poisoned")
+                .extend(errors);
+            self
+        }
+
+        fn request_times(&self) -> Vec<Instant> {
+            self.request_times.lock().expect("request times mutex poisoned").clone()
         }
 
         /// A node that has pruned history below `floor`, like a non-archive node after
@@ -2490,6 +2519,7 @@ mod tests {
                 .lock()
                 .expect("recorded ranges mutex poisoned")
                 .push((event_filter.from_block().to::<u64>(), event_filter.to_block().to::<u64>()));
+            self.request_times.lock().expect("request times mutex poisoned").push(Instant::now());
 
             let request_count = self.request_count.fetch_add(1, Ordering::SeqCst) + 1;
             if request_count >= self.cancel_after_requests {
@@ -2501,6 +2531,15 @@ mod tests {
                     "block not found for eth_getLogs, requested toBlock 603 is not yet available"
                         .to_string(),
                 ));
+            }
+
+            let scripted = self
+                .scripted_logs_errors
+                .lock()
+                .expect("scripted errors mutex poisoned")
+                .pop_front();
+            if let Some(error) = scripted {
+                return Err(error);
             }
 
             let from_block = event_filter.from_block().to::<u64>();
@@ -4583,14 +4622,41 @@ mod tests {
     }
 
     /// Issue #348: a node that pruned history answers `eth_getLogs` below its floor with
-    /// `4444 pruned history unavailable` (geth, reth and Nethermind; Erigon uses -32000).
+    /// JSON-RPC 4444 (geth, reth, Nethermind). Asking again for the same range is the only way
+    /// to get those blocks: a smaller range has the same hole, skipping it loses events, and
+    /// load-balanced pools (rpc.flashbots.net mixes archive and pruned nodes) serve it later.
     mod pruned_history {
         use super::*;
 
-        const FLOOR: u64 = 15_500_000;
+        /// The node has no history below this block; the streams start at block 100.
+        const FLOOR: u64 = 105;
+        /// Bounds on the wait between two attempts at a pruned range.
+        const MIN_RETRY_GAP: Duration = Duration::from_millis(500);
+        const MAX_RETRY_GAP: Duration = Duration::from_secs(60);
 
-        /// Historical-only stream over blocks 100..=110, all below the node's history floor.
-        async fn pruned_history_config(
+        /// A node over `inner` that is never cancelled by its request count.
+        fn node(inner: MockChainProvider) -> RecordingLiveProvider {
+            let mut provider = RecordingLiveProvider::recording(inner);
+            provider.cancel_after_requests = usize::MAX;
+            provider
+        }
+
+        /// A node with no history below `FLOOR`, cancelled at its `requests`-th request.
+        fn pruned_node(requests: usize) -> Arc<RecordingLiveProvider> {
+            let mut provider = node(MockChainProvider::new(1)).with_history_floor(FLOOR);
+            provider.cancel_after_requests = requests;
+            Arc::new(provider)
+        }
+
+        fn http_error(status: u16, body: &str) -> ProviderError {
+            ProviderError::RequestFailed(alloy::transports::TransportErrorKind::http_error(
+                status,
+                body.to_string(),
+            ))
+        }
+
+        /// Historical-only stream over blocks 100..=110.
+        async fn history_config(
             provider: Arc<RecordingLiveProvider>,
         ) -> Arc<EventProcessingConfig> {
             let cancel_token = provider.cancel_token.clone();
@@ -4605,69 +4671,16 @@ mod tests {
             config
         }
 
-        fn pruned_node(requests: usize) -> Arc<RecordingLiveProvider> {
-            let mut provider = RecordingLiveProvider::recording(MockChainProvider::new(1))
-                .with_history_floor(FLOOR);
-            provider.cancel_after_requests = requests;
-            Arc::new(provider)
+        /// Everything the history stream hands its consumer, one line per item.
+        async fn run_history(provider: &Arc<RecordingLiveProvider>) -> Vec<String> {
+            let config = history_config(provider.clone()).await;
+            fetch_logs_stream(config, false, None, None).map(describe).collect().await
         }
 
-        #[tokio::test]
-        async fn pruned_history_is_not_read_as_a_block_range_hint() {
-            let error = pruned_history_error(100, FLOOR);
-
-            let retry =
-                retry_with_block_range("test", &error, U64::from(100), U64::from(5_100), None)
-                    .await;
-
-            assert!(retry.is_none(), "a smaller range cannot bring pruned blocks back: {retry:?}");
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn sequential_history_does_not_shrink_a_pruned_range() {
-            let provider = pruned_node(12);
-            let config = pruned_history_config(provider.clone()).await;
-
-            let _ = fetch_logs_stream(config, false, None, None).collect::<Vec<_>>().await;
-
-            let ranges = provider.ranges();
-            assert!(
-                ranges.iter().all(|range| *range == (100, 110)),
-                "the pruned range was re-requested as smaller ranges: {ranges:?}"
-            );
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn sequential_history_does_not_hot_loop_on_a_pruned_node() {
-            let provider = pruned_node(12);
-            let config = pruned_history_config(provider.clone()).await;
-
-            let started = Instant::now();
-            let results = fetch_logs_stream(config, false, None, None).collect::<Vec<_>>().await;
-            let elapsed = started.elapsed();
-
-            let reported = results.iter().any(|result| {
-                result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.to_string().contains("pruned history unavailable"))
-            });
-            assert!(
-                reported || elapsed >= Duration::from_secs(1),
-                "{} eth_getLogs calls in {elapsed:?} and no error reached the consumer",
-                provider.ranges().len()
-            );
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn parallel_worker_failure_names_pruned_history() {
-            let (provider, asserter) = JsonRpcCachedProvider::mock_with_asserter(1);
-            for _ in 0..64 {
-                asserter.push_failure(pruned_history_payload(100, FLOOR));
-            }
-            let config = make_parallel_worker_config(provider).await;
+        /// Runs one parallel worker over blocks 100..=500 and returns its final batch.
+        async fn run_worker(provider: &Arc<RecordingLiveProvider>) -> Vec<String> {
+            let config = history_config(provider.clone()).await;
             let (tx, mut rx) = mpsc::channel(4);
-
             parallel_worker(
                 config,
                 WorkerState {
@@ -4677,20 +4690,266 @@ mod tests {
                     original_max_limit: None,
                 },
                 tx,
-                CancellationToken::new(),
+                provider.cancel_token.clone(),
                 Arc::new(AdaptiveConcurrency::new(1, 1, 1)),
                 Arc::new(AtomicUsize::new(1)),
                 Arc::new(Notify::new()),
             )
             .await;
-
             let batch = rx.recv().await.expect("the worker reports its sub-range");
-            let error =
-                batch.results.into_iter().find_map(Result::err).expect("the pruned range fails");
+            assert!(batch.is_final);
+            batch.results.into_iter().map(describe).collect()
+        }
+
+        fn describe(result: Result<FetchLogsResult, Box<dyn Error + Send>>) -> String {
+            match result {
+                Ok(batch) => format!(
+                    "logs {}..={} at blocks {:?}",
+                    batch.from_block,
+                    batch.to_block,
+                    batch.logs.iter().map(|log| log.block_number.unwrap()).collect::<Vec<_>>()
+                ),
+                Err(error) => format!("error: {error}"),
+            }
+        }
+
+        fn assert_paced(provider: &RecordingLiveProvider) {
+            let times = provider.request_times();
+            for (retry, pair) in times.windows(2).enumerate() {
+                let gap = pair[1] - pair[0];
+                assert!(
+                    (MIN_RETRY_GAP..=MAX_RETRY_GAP).contains(&gap),
+                    "retry {} came {gap:?} after the attempt before it",
+                    retry + 1
+                );
+            }
+        }
+
+        /// The range requested right after `error` answered the request for 100..=110.
+        async fn range_after(error: ProviderError) -> (u64, u64) {
+            let mut provider = node(MockChainProvider::new(1)).with_logs_errors([error]);
+            provider.cancel_after_requests = 2;
+            let provider = Arc::new(provider);
+            run_history(&provider).await;
+            let ranges = provider.ranges();
+            assert_eq!(ranges.len(), 2, "one failed request and one retry: {ranges:?}");
+            ranges[1]
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_retries_a_pruned_range_unchanged() {
+            let provider = pruned_node(12);
+
+            let published = run_history(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 110); 12], "every attempt asks for it all");
             assert!(
-                error.to_string().contains("pruned history unavailable"),
-                "the consumer is not told why the range failed: {error}"
+                published.is_empty(),
+                "nothing is published for unserved blocks: {published:?}"
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_paces_retries_of_a_pruned_range() {
+            let provider = pruned_node(8);
+
+            run_history(&provider).await;
+
+            assert_eq!(provider.request_times().len(), 8);
+            assert_paced(&provider);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_takes_a_pruned_range_once_the_node_serves_it() {
+            let provider = Arc::new(
+                node(
+                    MockChainProvider::new(1)
+                        .with_logs(vec![make_log_at_block(100), make_log_at_block(110)]),
+                )
+                .with_logs_errors((0..3).map(|_| pruned_history_error(100, FLOOR))),
+            );
+
+            let published = run_history(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 110); 4]);
+            assert_eq!(published, vec!["logs 100..=110 at blocks [100, 110]"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_stops_waiting_on_a_pruned_range_when_cancelled() {
+            // The request cap only ends a loop that never waits.
+            let provider = pruned_node(1_000);
+            let cancel_at = Duration::from_secs(10);
+            let cancel_token = provider.cancel_token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(cancel_at).await;
+                cancel_token.cancel();
+            });
+
+            let started = Instant::now();
+            let published = run_history(&provider).await;
+            let elapsed = started.elapsed();
+
+            assert!(elapsed >= cancel_at, "still retrying when cancelled, stopped at {elapsed:?}");
+            assert!(
+                elapsed <= cancel_at + Duration::from_secs(1),
+                "a pending retry outlived cancellation: stopped at {elapsed:?}"
+            );
+            assert!(
+                provider.request_times().iter().all(|at| *at - started <= cancel_at),
+                "requested again after cancellation"
+            );
+            assert!(published.is_empty(), "{published:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn pruned_history_is_recognised_by_its_error_code() {
+            let envelope = r#"{"jsonrpc":"2.0","id":1,"error":{"code":4444,"message":"pruned history unavailable"}}"#;
+            let answers = [
+                ("geth", rpc_error(4444, "pruned history unavailable")),
+                ("reth", pruned_history_error(100, FLOOR)),
+                ("nethermind", rpc_error(4444, "Pruned history unavailable")),
+                ("any wording", rpc_error(4444, "history expired")),
+                ("http 400 body", http_error(400, envelope)),
+            ];
+
+            for (node, error) in answers {
+                assert_eq!(range_after(error).await, (100, 110), "{node}: retry the whole range");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn other_errors_still_resize_the_range() {
+            assert_eq!(range_after(rpc_error(-32603, "internal error")).await, (100, 105));
+            assert_eq!(
+                range_after(rpc_error(-32602, "this block range should work: [0x64, 0x66]")).await,
+                (100, 102),
+                "the provider's range hint"
+            );
+            // The code decides, not the wording.
+            assert_eq!(
+                range_after(rpc_error(
+                    -32000,
+                    "pruned history unavailable: requested 100, earliest available 105"
+                ))
+                .await,
+                (100, 105)
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pruned_range_is_reported_with_its_cause_and_remedy() {
+            let (logs, _guard) = CapturedLogs::install();
+            let provider = pruned_node(3);
+            let config = history_config(provider.clone()).await;
+            let event = config.info_log_name();
+
+            fetch_logs_stream(config, false, None, None).collect::<Vec<_>>().await;
+
+            let text = logs.text();
+            let line = text
+                .lines()
+                .find(|line| line.contains("pruned history unavailable: requested 100"))
+                .unwrap_or_else(|| panic!("no log line carries the node's answer:\n{text}"));
+            for part in [event.as_str(), "100 - 110", "archive", "start_block"] {
+                assert!(line.contains(part), "{part:?} missing from: {line}");
+            }
+            assert!(
+                !text.contains("Computed a fallback block range"),
+                "a pruned range is not a range-size problem:\n{text}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pruned_address_chunk_publishes_no_partial_batch() {
+            let (provider, asserter) =
+                JsonRpcCachedProvider::mock_with_asserter_and_address_filtering(
+                    1,
+                    AddressFiltering::MaxAddressPerGetLogsRequest(1),
+                );
+            asserter.push_success(&vec![make_log_at_block_with_index(100, 0)]);
+            asserter.push_failure(pruned_history_payload(100, FLOOR));
+            let (tx, mut rx) = mpsc::channel(4);
+
+            let result = fetch_historic_logs_stream(
+                false,
+                BlockClock::new(None, None, Arc::new(MockChainProvider::new(1))),
+                provider.as_ref(),
+                &tx,
+                &B256::ZERO,
+                make_address_filter(),
+                None,
+                U64::from(500),
+                "test",
+            )
+            .await
+            .expect("the range stays pending");
+
+            assert!(rx.try_recv().is_err(), "one chunk's logs were published without the other's");
+            assert_eq!(
+                (result.next.from_block(), result.next.to_block()),
+                (U64::from(100), U64::from(500))
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn parallel_worker_retries_a_pruned_range_unchanged() {
+            // More attempts than the worker's stuck-range limit.
+            let provider = pruned_node(15);
+
+            let published = run_worker(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 500); 15], "every attempt asks for it all");
+            assert!(
+                published.is_empty(),
+                "nothing is published for unserved blocks: {published:?}"
+            );
+            assert_paced(&provider);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn parallel_worker_takes_a_pruned_range_once_the_node_serves_it() {
+            let logs = [100, 500]
+                .map(|block| {
+                    let mut log = make_log_at_block(block);
+                    log.inner.address = Address::from([1u8; 20]);
+                    log
+                })
+                .to_vec();
+            let provider = Arc::new(
+                node(MockChainProvider::new(1).with_logs(logs))
+                    .with_logs_errors((0..12).map(|_| pruned_history_error(100, FLOOR))),
+            );
+
+            let published = run_worker(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 500); 13]);
+            assert_eq!(published, vec!["logs 100..=500 at blocks [100, 500]"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn live_refetches_a_pruned_window_whole() {
+            let provider = Arc::new(
+                node(
+                    MockChainProvider::new(1)
+                        .with_blocks(vec![busy_tip()])
+                        .with_logs(vec![tip_log(0)]),
+                )
+                .with_logs_errors([rpc_error(4444, "pruned history unavailable")]),
+            );
+
+            let (batch, _) =
+                first_live_batch(&provider, stream_filter(TIP - 3), TIP - 4, false, "test").await;
+
+            let ranges = provider.ranges();
+            assert_eq!(
+                ranges.get(1),
+                ranges.first(),
+                "the window is fetched again whole: {ranges:?}"
+            );
+            assert_eq!(ranges.len(), 2, "{ranges:?}");
+            assert_eq!(batch.from_block, U64::from(TIP - 3));
+            assert_eq!(block_and_index(&batch.logs), vec![(Some(TIP), Some(0))]);
         }
     }
 }
