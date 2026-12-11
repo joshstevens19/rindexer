@@ -6,7 +6,7 @@
 //! (testcontainers). Mutates process-global `DATABASE_URL` —
 //! safe under `cargo nextest` (process per test), which is what CI runs.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rindexer::PostgresClient;
 use testcontainers::runners::AsyncRunner;
@@ -69,8 +69,10 @@ async fn starting_up_is_not_ready_but_login_rejection_is() {
     assert!(PostgresClient::is_ready().await);
 }
 
-#[tokio::test]
-async fn a_server_that_never_answers_is_not_ready_within_three_seconds() {
+// Paused clock: the probe's timers fire deterministically, so this pins the 3s cap exactly
+// without depending on how fast the machine is.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_never_answers_is_not_ready_after_three_seconds() {
     // Accepts connections and never replies, like a half-open or stalled server.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -82,9 +84,8 @@ async fn a_server_that_never_answers_is_not_ready_within_three_seconds() {
     });
     std::env::set_var("DATABASE_URL", format!("postgresql://postgres:postgres@{addr}/postgres"));
 
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     assert!(!PostgresClient::is_ready().await);
-    // Capped at 3s like `pg_isready`, well before the 5s connect timeout in `new()`.
-    let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_millis(4500), "probe took {elapsed:?}");
+    // Capped at 3s like `pg_isready`, not `new()`'s 5s connect timeout.
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
 }

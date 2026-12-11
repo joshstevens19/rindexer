@@ -637,8 +637,13 @@ mod tests {
 
     use super::*;
 
+    // Both tests set process-wide env vars; serialize them so plain `cargo test` threads can't
+    // swap each other's `DATABASE_URL` (nextest already runs each test in its own process).
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn postgres_wait_does_not_need_host_tools() {
+        let _env = ENV_LOCK.lock().await;
         let closed_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         env::set_var("PATH", "");
         env::set_var(
@@ -672,6 +677,7 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_wait_logs_the_real_error_when_it_gives_up() {
+        let _env = ENV_LOCK.lock().await;
         #[derive(Clone, Default)]
         struct Logs(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Logs {
@@ -710,6 +716,8 @@ mod tests {
 
         assert_eq!(err, "Postgres did not become available within the given retries.");
         let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert!(logs.contains("password missing"), "cause not logged:\n{logs}");
+        // Logged once, by the final attempt only (the probes stay quiet), with the usual prefix.
+        let line = "Error connecting to database: invalid configuration: password missing";
+        assert_eq!(logs.matches(line).count(), 1, "expected `{line}` once in:\n{logs}");
     }
 }
