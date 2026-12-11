@@ -7,6 +7,7 @@
 -------------------------------------------------
 - fix: `rindexer start all` exits with a non-zero status when the indexer fails to start, matching `rindexer start indexer` and `rindexer start graphql`
 - fix: csv storage now actually serializes writes to the same file — the writer lock was never acquired, so concurrent `append`/`append_bulk` calls could interleave rows
+- fix: **First-run postgres auto-start no longer needs `pg_isready`** — `rindexer start` no longer fails on first run when it auto-starts the `docker-compose.yml` postgres on a host without `pg_isready` installed; it now waits for the container using rindexer's own postgres client and your `DATABASE_URL` settings, so only docker is needed; a postgres that is up but rejects the login (e.g. wrong password) still fails fast and logs the real error; if the wait runs out (about 100 seconds, e.g. when `DATABASE_URL` is missing a password the server requires), rindexer makes one last connection attempt and logs the underlying connection error. The `Error connecting to database: …` error log now includes the underlying cause after the existing prefix (e.g. `invalid configuration: password missing`, `db error: FATAL: password authentication failed …`), so log alerts matching the prefix keep working. The `Failed to check Postgres status: …` error log line no longer exists, so update any log alerts matching it ([#230](https://github.com/joshstevens19/rindexer/issues/230))
 
 ### Features
 -------------------------------------------------

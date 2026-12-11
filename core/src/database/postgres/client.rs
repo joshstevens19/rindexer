@@ -15,8 +15,8 @@ use rust_decimal::Decimal;
 use tokio::{task, time::timeout};
 pub use tokio_postgres::types::{ToSql, Type as PgType};
 use tokio_postgres::{
-    binary_copy::BinaryCopyInWriter, config::SslMode, Config, CopyInSink, Error as PgError, Row,
-    Statement, ToStatement, Transaction as PgTransaction,
+    binary_copy::BinaryCopyInWriter, config::SslMode, error::SqlState, Config, CopyInSink,
+    Error as PgError, Row, Statement, ToStatement, Transaction as PgTransaction,
 };
 use tracing::error;
 
@@ -129,7 +129,31 @@ pub struct PostgresClient {
 
 impl PostgresClient {
     pub async fn new() -> Result<Self, PostgresConnectionError> {
-        async fn _new(disable_ssl: bool) -> Result<PostgresClient, PostgresConnectionError> {
+        Self::connect(true, &mut false).await
+    }
+
+    /// Whether the server behind `DATABASE_URL` is up, like `pg_isready`: it accepts a connection
+    /// (same settings as [`PostgresClient::new`]), or rejects it with a server error such as a bad
+    /// password, so callers fail fast on that error instead of waiting. Failures are not logged,
+    /// so this can poll a database that is still starting up.
+    pub async fn is_ready() -> bool {
+        let mut server_answered = false;
+        match timeout(Duration::from_secs(3), Self::connect(false, &mut server_answered)).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(_)) => server_answered,
+            Err(_) => false,
+        }
+    }
+
+    async fn connect(
+        log_errors: bool,
+        server_answered: &mut bool,
+    ) -> Result<Self, PostgresConnectionError> {
+        async fn _new(
+            disable_ssl: bool,
+            log_errors: bool,
+            server_answered: &mut bool,
+        ) -> Result<PostgresClient, PostgresConnectionError> {
             let connection_str = connection_string()?;
             let mut config: Config = connection_str
                 .parse()
@@ -163,15 +187,22 @@ impl PostgresClient {
                 {
                     Ok(Ok((client, connection))) => (client, connection),
                     Ok(Err(e)) => {
+                        *server_answered |= e
+                            .as_db_error()
+                            .is_some_and(|db| db.code() != &SqlState::CANNOT_CONNECT_NOW);
                         // retry without ssl if ssl has been attempted and failed
                         if !disable_ssl && config.get_ssl_mode() == SslMode::Prefer {
-                            return Box::pin(_new(true)).await;
+                            return Box::pin(_new(true, log_errors, server_answered)).await;
                         }
-                        error!("Error connecting to database: {}", e);
+                        if log_errors {
+                            error!("Error connecting to database: {}", pg_error_to_string(&e));
+                        }
                         return Err(PostgresConnectionError::CanNotConnectToDatabase);
                     }
                     Err(e) => {
-                        error!("Timeout connecting to database: {}", e);
+                        if log_errors {
+                            error!("Timeout connecting to database: {}", e);
+                        }
                         return Err(PostgresConnectionError::CanNotConnectToDatabase);
                     }
                 };
@@ -203,7 +234,7 @@ impl PostgresClient {
             Ok(PostgresClient { pool })
         }
 
-        _new(false).await
+        _new(false, log_errors, server_answered).await
     }
 
     pub async fn from_connection(

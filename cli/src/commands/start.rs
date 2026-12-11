@@ -20,32 +20,35 @@ use crate::{
     rindexer_yaml::validate_rindexer_yaml_exist,
 };
 
-fn check_postgres_connection(conn_str: &str, max_retries: u32) -> Result<(), String> {
+async fn check_postgres_connection(max_retries: u32) -> Result<(), String> {
     let mut retries = 0;
 
     while retries < max_retries {
-        let status = Command::new("pg_isready").args(["-d", conn_str]).output().map_err(|e| {
-            let error = format!("Failed to check Postgres status: {e}");
-            rindexer_error!(error);
-            error
-        })?;
-
-        if status.status.success() {
+        if PostgresClient::is_ready().await {
             return Ok(());
         }
 
         retries += 1;
-        thread::sleep(Duration::from_millis(500));
+        tokio::time::sleep(Duration::from_millis(500)).await;
         rindexer_info!(
             "Waiting for Postgres to become available this may take a few attempts... attempt: {}",
             retries
         );
     }
 
+    // `is_ready` polls silently, so it can't say why postgres never answered (e.g. a
+    // `DATABASE_URL` without its password). One last logged attempt shows the real cause.
+    if PostgresClient::new().await.is_ok() {
+        return Ok(());
+    }
+
     Err("Postgres did not become available within the given retries.".into())
 }
 
-fn check_docker_compose_status(project_path: &PathBuf, max_retries: u32) -> Result<(), String> {
+async fn check_docker_compose_status(
+    project_path: &PathBuf,
+    max_retries: u32,
+) -> Result<(), String> {
     let mut retries = 0;
 
     while retries < max_retries {
@@ -64,8 +67,8 @@ fn check_docker_compose_status(project_path: &PathBuf, max_retries: u32) -> Resu
             if !output.contains("Exit") && output.contains("Up") {
                 rindexer_info!("All containers are up and running.");
 
-                return if let Ok(conn_str) = env::var("DATABASE_URL") {
-                    check_postgres_connection(&conn_str, max_retries).map_err(|e| {
+                return if env::var("DATABASE_URL").is_ok() {
+                    check_postgres_connection(max_retries).await.map_err(|e| {
                         let error = format!("Failed to connect to PostgresSQL: {e}");
                         rindexer_error!(error);
                         error
@@ -82,7 +85,7 @@ fn check_docker_compose_status(project_path: &PathBuf, max_retries: u32) -> Resu
         }
 
         retries += 1;
-        thread::sleep(Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_millis(200)).await;
         rindexer_info!("Waiting for docker compose containers to start...");
     }
 
@@ -373,7 +376,7 @@ async fn handle_clickhouse_schema_sync(
     Ok(true)
 }
 
-fn start_docker_compose(project_path: &PathBuf) -> Result<(), String> {
+async fn start_docker_compose(project_path: &PathBuf) -> Result<(), String> {
     if !project_path.exists() {
         return Err(format!("Project path does not exist: {project_path:?}"));
     }
@@ -398,7 +401,7 @@ fn start_docker_compose(project_path: &PathBuf) -> Result<(), String> {
 
     rindexer_info!("Docker starting up the postgres container..");
 
-    check_docker_compose_status(project_path, 200)
+    check_docker_compose_status(project_path, 200).await
 }
 
 /// When `--watch` is enabled, the outer process acts as a restart loop.
@@ -474,7 +477,7 @@ pub async fn start(
                 );
             }
 
-            match start_docker_compose(&project_path) {
+            match start_docker_compose(&project_path).await {
                 Ok(_) => {
                     rindexer_info!("Docker postgres containers started up successfully");
                 }
@@ -622,4 +625,100 @@ pub async fn start(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    // Both tests set process-wide env vars; serialize them so plain `cargo test` threads can't
+    // swap each other's `DATABASE_URL` (nextest already runs each test in its own process).
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn postgres_wait_does_not_need_host_tools() {
+        let _env = ENV_LOCK.lock().await;
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        env::set_var("PATH", "");
+        env::set_var(
+            "DATABASE_URL",
+            format!("postgresql://postgres:postgres@{closed_port}/postgres"),
+        );
+
+        let err = check_postgres_connection(2).await.unwrap_err();
+
+        assert_eq!(err, "Postgres did not become available within the given retries.");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut startup = vec![0; socket.read_i32().await? as usize - 4];
+            socket.read_exact(&mut startup).await?;
+            let fields = b"SFATAL\0C28P01\0Mpassword authentication failed\0\0";
+            let mut msg = vec![b'E'];
+            msg.extend((fields.len() as i32 + 4).to_be_bytes());
+            msg.extend(fields);
+            socket.write_all(&msg).await
+        });
+        env::set_var(
+            "DATABASE_URL",
+            format!("postgresql://postgres:postgres@{addr}/postgres?sslmode=disable"),
+        );
+
+        assert_eq!(check_postgres_connection(2).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn postgres_wait_logs_the_real_error_when_it_gives_up() {
+        let _env = ENV_LOCK.lock().await;
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _logger = tracing::subscriber::set_default(
+            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish(),
+        );
+
+        // A server that asks for a password, so a `DATABASE_URL` without one fails client-side.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut startup = vec![0; socket.read_i32().await? as usize - 4];
+                socket.read_exact(&mut startup).await?;
+                // AuthenticationCleartextPassword: 'R', length 8, auth type 3
+                socket.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        env::set_var(
+            "DATABASE_URL",
+            format!("postgresql://postgres@{addr}/postgres?sslmode=disable"),
+        );
+
+        let err = check_postgres_connection(2).await.unwrap_err();
+
+        assert_eq!(err, "Postgres did not become available within the given retries.");
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        // Logged once, by the final attempt only (the probes stay quiet), with the usual prefix.
+        let line = "Error connecting to database: invalid configuration: password missing";
+        assert_eq!(logs.matches(line).count(), 1, "expected `{line}` once in:\n{logs}");
+    }
 }
