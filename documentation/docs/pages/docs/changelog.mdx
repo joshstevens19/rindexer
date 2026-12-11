@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: `rindexer start all` exits with a non-zero status when the indexer fails to start, matching `rindexer start indexer` and `rindexer start graphql`
 - fix: csv storage now actually serializes writes to the same file — the writer lock was never acquired, so concurrent `append`/`append_bulk` calls could interleave rows
 
 ### Features
