@@ -306,6 +306,7 @@ pub fn fetch_logs_stream(
             }
         }
 
+        let mut pruned_history_retries: u32 = 0;
         while current_filter.from_block() <= snapshot_to_block {
             if !is_running() || config.cancel_token().is_cancelled() {
                 break;
@@ -337,6 +338,24 @@ pub fn fetch_logs_stream(
             }
 
             if let Some(result) = result {
+                if let Some(message) = &result.pruned_history {
+                    let delay = pruned_history_retry_delay(pruned_history_retries);
+                    pruned_history_retries = pruned_history_retries.saturating_add(1);
+                    log_pruned_history(
+                        &config.info_log_name(),
+                        IndexingEventProgressStatus::syncing_log(),
+                        current_filter.from_block(),
+                        current_filter.to_block(),
+                        message,
+                        &format!("in {delay:?}"),
+                    );
+                    if !wait_to_retry_pruned_history(delay, config.cancel_token()).await {
+                        break;
+                    }
+                    continue;
+                }
+                pruned_history_retries = 0;
+
                 // Useful for occasionally breaking out of temporary limitations or parsing errors
                 // that lock down to a `1` block limitation. Returns back to the original
                 let new_max_block_range_limitation = if random_bool(0.10) {
@@ -394,6 +413,9 @@ pub fn fetch_logs_stream(
 struct ProcessHistoricLogsStreamResult {
     pub next: RindexerEventFilter,
     pub max_block_range_limitation: Option<U64>,
+    /// The node's message when it said it pruned this range's history (JSON-RPC 4444). `next`
+    /// is then the same range, to ask for again after a pause.
+    pub pruned_history: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,6 +453,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
         return Some(ProcessHistoricLogsStreamResult {
             next: current_filter.set_from_block(to_block).set_to_block(to_block + U64::from(1)),
             max_block_range_limitation,
+            pruned_history: None,
         });
     }
 
@@ -458,6 +481,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                 return Some(ProcessHistoricLogsStreamResult {
                     next: current_filter,
                     max_block_range_limitation,
+                    pruned_history: None,
                 });
             }
             debug!(
@@ -509,6 +533,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                                 .set_from_block(from_block)
                                 .set_to_block(halved_to_block),
                             max_block_range_limitation,
+                            pruned_history: None,
                         });
                     }
                 }
@@ -549,6 +574,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                 return Some(ProcessHistoricLogsStreamResult {
                     next: current_filter.set_from_block(next_from_block).set_to_block(new_to_block),
                     max_block_range_limitation,
+                    pruned_history: None,
                 });
             }
 
@@ -580,6 +606,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                 return Some(ProcessHistoricLogsStreamResult {
                     next: current_filter.set_from_block(next_from_block).set_to_block(new_to_block),
                     max_block_range_limitation,
+                    pruned_history: None,
                 });
             }
         }
@@ -591,6 +618,15 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                 return Some(ProcessHistoricLogsStreamResult {
                     next: current_filter,
                     max_block_range_limitation,
+                    pruned_history: None,
+                });
+            }
+
+            if let Some(message) = pruned_history_message(&err) {
+                return Some(ProcessHistoricLogsStreamResult {
+                    next: current_filter,
+                    max_block_range_limitation,
+                    pruned_history: Some(message),
                 });
             }
 
@@ -628,6 +664,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                         .set_from_block(U64::from(retry_result.from))
                         .set_to_block(U64::from(retry_result.to)),
                     max_block_range_limitation: retry_result.max_block_range,
+                    pruned_history: None,
                 });
             }
 
@@ -648,6 +685,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
             return Some(ProcessHistoricLogsStreamResult {
                 next: current_filter.set_from_block(from_block).set_to_block(halved_to_block),
                 max_block_range_limitation,
+                pruned_history: None,
             });
         }
     }
@@ -857,6 +895,7 @@ async fn parallel_worker(
     const MAX_STUCK_ITERATIONS: usize = 10;
     let mut stuck_iterations: usize = 0;
     let mut last_range: Option<(U64, U64)> = None;
+    let mut pruned_history_retries: u32 = 0;
 
     while current_filter.from_block() <= sub_range_end {
         if !is_running() || cancel_token.is_cancelled() {
@@ -912,6 +951,7 @@ async fn parallel_worker(
 
         match maybe_result {
             Some(fetch_result) => {
+                pruned_history_retries = 0;
                 controller.record_success();
                 results.push(Ok(fetch_result));
 
@@ -938,6 +978,22 @@ async fn parallel_worker(
 
         match next_state {
             Some(next) => {
+                if let Some(message) = &next.pruned_history {
+                    let delay = pruned_history_retry_delay(pruned_history_retries);
+                    pruned_history_retries = pruned_history_retries.saturating_add(1);
+                    log_pruned_history(
+                        &info_log_name,
+                        IndexingEventProgressStatus::syncing_log(),
+                        current_filter.from_block(),
+                        current_filter.to_block(),
+                        message,
+                        &format!("in {delay:?}"),
+                    );
+                    if !wait_to_retry_pruned_history(delay, &cancel_token).await {
+                        break;
+                    }
+                    continue;
+                }
                 let new_range = (next.next.from_block(), next.next.to_block());
                 if last_range == Some(new_range) && error_kind.is_some() {
                     stuck_iterations += 1;
@@ -991,6 +1047,65 @@ async fn parallel_worker(
 enum FetchErrorKind {
     RateLimit,
     Other,
+}
+
+/// JSON-RPC error code for blocks whose history the node pruned (execution-apis, EIP-4444).
+const PRUNED_HISTORY_ERROR_CODE: i64 = 4444;
+/// Pause before asking again for a pruned range: doubles per attempt from the min to the max.
+const PRUNED_HISTORY_RETRY_MIN: Duration = Duration::from_secs(1);
+const PRUNED_HISTORY_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The node's message if `error` says it pruned the requested history: JSON-RPC code 4444,
+/// as an RPC error or in the body of a non-2xx HTTP response. The code decides, not the wording.
+fn pruned_history_message(error: &ProviderError) -> Option<String> {
+    let ProviderError::RequestFailed(error) = error else {
+        return None;
+    };
+    if let Some(payload) = error.as_error_resp() {
+        return (payload.code == PRUNED_HISTORY_ERROR_CODE).then(|| payload.message.to_string());
+    }
+    let body = &error.as_transport_err()?.as_http_error()?.body;
+    let error = serde_json::from_str::<serde_json::Value>(body).ok()?.get("error")?.clone();
+    (error.get("code")?.as_i64()? == PRUNED_HISTORY_ERROR_CODE).then(|| {
+        error.get("message").and_then(|message| message.as_str()).unwrap_or_default().to_string()
+    })
+}
+
+fn pruned_history_retry_delay(retries: u32) -> Duration {
+    PRUNED_HISTORY_RETRY_MIN.saturating_mul(1 << retries.min(5)).min(PRUNED_HISTORY_RETRY_MAX)
+}
+
+/// Waits `delay` before a pruned range is asked for again. False when shutdown or
+/// `cancel_token` ended the wait first.
+async fn wait_to_retry_pruned_history(delay: Duration, cancel_token: &CancellationToken) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        if !is_running() {
+            return false;
+        }
+        tokio::select! {
+            _ = cancel_token.cancelled() => return false,
+            _ = tokio::time::sleep((deadline - now).min(Duration::from_secs(1))) => {}
+        }
+    }
+}
+
+fn log_pruned_history(
+    info_log_name: &str,
+    status: impl std::fmt::Display,
+    from_block: U64,
+    to_block: U64,
+    message: &str,
+    retry: &str,
+) {
+    error!(
+        "{} - {} - RPC node has no history for blocks {} - {}: \"{}\". Retrying {}. Use an archive RPC for this network, or set start_block at or after the node's earliest available block",
+        info_log_name, status, from_block, to_block, message, retry
+    );
 }
 
 fn classify_fetch_error(err: &ProviderError) -> FetchErrorKind {
@@ -1047,6 +1162,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
             Some(ProcessHistoricLogsStreamResult {
                 next: current_filter.set_from_block(to_block).set_to_block(to_block + U64::from(1)),
                 max_block_range_limitation,
+                pruned_history: None,
             }),
             None,
         );
@@ -1080,6 +1196,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                                 .set_from_block(from_block)
                                 .set_to_block(halved_block_number(to_block, from_block)),
                             max_block_range_limitation,
+                            pruned_history: None,
                         }),
                         Some(FetchErrorKind::Other),
                     );
@@ -1105,6 +1222,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                                 .set_from_block(next_from_block)
                                 .set_to_block(new_to_block),
                             max_block_range_limitation,
+                            pruned_history: None,
                         }),
                         None,
                     )
@@ -1131,6 +1249,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                                 .set_from_block(next_from_block)
                                 .set_to_block(new_to_block),
                             max_block_range_limitation,
+                            pruned_history: None,
                         }),
                         None,
                     )
@@ -1138,6 +1257,17 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
             }
         }
         Err(err) => {
+            if let Some(message) = pruned_history_message(&err) {
+                return (
+                    None,
+                    Some(ProcessHistoricLogsStreamResult {
+                        next: current_filter,
+                        max_block_range_limitation,
+                        pruned_history: Some(message),
+                    }),
+                    None,
+                );
+            }
             let kind = classify_fetch_error(&err);
 
             if let Some(retry_result) = retry_with_block_range(
@@ -1156,6 +1286,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                             .set_from_block(U64::from(retry_result.from))
                             .set_to_block(U64::from(retry_result.to)),
                         max_block_range_limitation: retry_result.max_block_range,
+                        pruned_history: None,
                     }),
                     Some(kind),
                 );
@@ -1178,6 +1309,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                 Some(ProcessHistoricLogsStreamResult {
                     next: current_filter.set_from_block(from_block).set_to_block(halved_to_block),
                     max_block_range_limitation,
+                    pruned_history: None,
                 }),
                 Some(kind),
             );
@@ -1928,7 +2060,16 @@ async fn live_indexing_stream(
                                         }
                                     }
                                     Err(err) => {
-                                        if let Some(retry_result) = retry_with_block_range(
+                                        if let Some(message) = pruned_history_message(&err) {
+                                            log_pruned_history(
+                                                info_log_name,
+                                                IndexingEventProgressStatus::live_log(),
+                                                from_block,
+                                                to_block,
+                                                &message,
+                                                "on the next poll",
+                                            );
+                                        } else if let Some(retry_result) = retry_with_block_range(
                                             info_log_name,
                                             &err,
                                             from_block,

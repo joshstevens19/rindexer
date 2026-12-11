@@ -35,6 +35,28 @@ You can use [chainlist](https://chainlist.org/) to find all the providers which 
 
 rindexer should work with any local nodes you run including [Anvil](https://book.getfoundry.sh/anvil/) and [Hardhat](https://hardhat.org/)
 
+## Pruned (non-archive) nodes
+
+Many nodes no longer keep old history: Ethereum clients can drop pre-merge blocks and receipts
+([EIP-4444](https://eips.ethereum.org/EIPS/eip-4444) history expiry), and full nodes can prune receipts older than a few
+thousand blocks. To index from an older `start_block` you need an RPC that still serves those logs, usually an archive node.
+
+When a node says it has pruned the requested blocks (JSON-RPC error `4444`, returned by geth, reth and Nethermind),
+rindexer does not skip them. It asks for the same block range again, waiting 1 second and doubling up to 30 seconds
+between attempts, and logs:
+
+```
+RPC node has no history for blocks <from> - <to>: "<node message>". Retrying in <delay>. Use an archive RPC for this network, or set start_block at or after the node's earliest available block
+```
+
+Some load-balanced public RPCs mix archive and pruned nodes, so a later attempt can succeed. If the error keeps
+repeating, point the network's `rpc` at an archive node or move `start_block` to a block the node still serves.
+
+:::warning
+Some nodes return an empty result instead of an error for blocks they no longer have, which rindexer cannot tell apart
+from a range with no events. If you index old blocks, use an RPC you know keeps full history.
+:::
+
 ## RPC Proxy and Caching
 
 [eRPC](https://github.com/erpc/erpc) is a fault-tolerant EVM RPC proxy and re-org aware permanent caching solution. It is built with read-heavy use-cases in mind such as data indexing and high-load frontend usage.

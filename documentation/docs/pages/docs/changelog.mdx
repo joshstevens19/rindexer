@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: **Pruned RPC history** — when a node answers `eth_getLogs` with JSON-RPC error `4444` (pruned history, e.g. a non-archive node after pre-merge history expiry), rindexer now asks for the same block range again after a pause (1s, doubling to 30s) and logs `RPC node has no history for blocks <from> - <to>: "<node message>"` with the fix (an archive RPC, or a `start_block` at or after the node's earliest available block). Previously it shrank the range to a single block and re-requested it in a tight loop (thousands of requests a second) with only a `Computed a fallback block range` warning, which no longer appears for these errors. Applies to historical (including `fetch_concurrency`) and live indexing; nothing is indexed or checkpointed for the range until a node serves it ([#348](https://github.com/joshstevens19/rindexer/issues/348))
 - fix: `rindexer start all` exits with a non-zero status when the indexer fails to start, matching `rindexer start indexer` and `rindexer start graphql`
 - fix: csv storage now actually serializes writes to the same file — the writer lock was never acquired, so concurrent `append`/`append_bulk` calls could interleave rows
 
