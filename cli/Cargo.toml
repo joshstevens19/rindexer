@@ -29,6 +29,10 @@ rustls = { workspace = true }
 jemallocator = { version = "0.6.1", package = "tikv-jemallocator", optional = true }
 jemalloc-ctl = { version = "0.6.1", package = "tikv-jemalloc-ctl", optional = true }
 
+[dev-dependencies]
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

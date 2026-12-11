@@ -195,7 +195,7 @@ impl PostgresClient {
                             return Box::pin(_new(true, log_errors, server_answered)).await;
                         }
                         if log_errors {
-                            error!("Error connecting to database: {}", e);
+                            error!("Error connecting to database: {}", pg_error_to_string(&e));
                         }
                         return Err(PostgresConnectionError::CanNotConnectToDatabase);
                     }

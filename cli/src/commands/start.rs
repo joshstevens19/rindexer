@@ -36,6 +36,12 @@ async fn check_postgres_connection(max_retries: u32) -> Result<(), String> {
         );
     }
 
+    // `is_ready` polls silently, so it can't say why postgres never answered (e.g. a
+    // `DATABASE_URL` without its password). One last logged attempt shows the real cause.
+    if PostgresClient::new().await.is_ok() {
+        return Ok(());
+    }
+
     Err("Postgres did not become available within the given retries.".into())
 }
 
@@ -622,6 +628,8 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -660,5 +668,48 @@ mod tests {
         );
 
         assert_eq!(check_postgres_connection(2).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn postgres_wait_logs_the_real_error_when_it_gives_up() {
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _logger = tracing::subscriber::set_default(
+            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish(),
+        );
+
+        // A server that asks for a password, so a `DATABASE_URL` without one fails client-side.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut startup = vec![0; socket.read_i32().await? as usize - 4];
+                socket.read_exact(&mut startup).await?;
+                // AuthenticationCleartextPassword: 'R', length 8, auth type 3
+                socket.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        env::set_var(
+            "DATABASE_URL",
+            format!("postgresql://postgres@{addr}/postgres?sslmode=disable"),
+        );
+
+        let err = check_postgres_connection(2).await.unwrap_err();
+
+        assert_eq!(err, "Postgres did not become available within the given retries.");
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("password missing"), "cause not logged:\n{logs}");
     }
 }
