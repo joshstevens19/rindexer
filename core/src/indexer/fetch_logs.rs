@@ -166,7 +166,10 @@ pub fn fetch_logs_stream(
                     let mut sequence_id: u64 = 0;
 
                     while next_from <= snapshot_to_block {
-                        if !is_running() || dispatcher_cancel.is_cancelled() {
+                        if !is_running()
+                            || dispatcher_cancel.is_cancelled()
+                            || worker_tx.is_closed()
+                        {
                             break;
                         }
 
@@ -182,6 +185,9 @@ pub fn fetch_logs_stream(
                                 break;
                             }
                             notified.await;
+                        }
+                        if worker_tx.is_closed() {
+                            break;
                         }
 
                         dispatcher_active.fetch_add(1, Ordering::Release);
@@ -223,23 +229,39 @@ pub fn fetch_logs_stream(
                 });
 
                 // Reorder buffer: forwards worker results in strict sequence_id order.
+                // Resolves to whether every result reached the consumer without an error.
                 let reorder_tx = tx.clone();
                 let reorder_handle = tokio::spawn(async move {
                     let mut buffer = ReorderBuffer::new();
-                    while let Some(batch) = worker_rx.recv().await {
+                    loop {
+                        // A worker waiting on pruned history sends nothing, so a dropped
+                        // consumer is noticed here rather than on the next send.
+                        let batch = tokio::select! {
+                            batch = worker_rx.recv() => batch,
+                            _ = reorder_tx.closed() => return false,
+                        };
+                        let Some(batch) = batch else { break };
                         for r in buffer.accept(batch) {
-                            if reorder_tx.send(r).await.is_err() {
-                                return;
+                            let failed = r.is_err();
+                            // The consumer stops at the first error. Returning drops
+                            // `worker_rx`, which stops the dispatcher and the workers too.
+                            if reorder_tx.send(r).await.is_err() || failed {
+                                return false;
                             }
                         }
                     }
+                    true
                 });
 
                 if let Err(e) = dispatcher_handle.await {
                     error!("{} - Dispatcher task failed: {:?}", config.info_log_name(), e);
                 }
-                if let Err(e) = reorder_handle.await {
-                    error!("{} - Reorder task failed: {:?}", config.info_log_name(), e);
+                match reorder_handle.await {
+                    Ok(true) => {}
+                    // A sub-range ended in an error (or the consumer is gone), so blocks were
+                    // left unindexed: not finished, and no live handoff.
+                    Ok(false) => return,
+                    Err(e) => error!("{} - Reorder task failed: {:?}", config.info_log_name(), e),
                 }
 
                 info!(
@@ -309,6 +331,10 @@ pub fn fetch_logs_stream(
         let mut pruned_history_retries: u32 = 0;
         while current_filter.from_block() <= snapshot_to_block {
             if !is_running() || config.cancel_token().is_cancelled() {
+                if pruned_history_retries > 0 {
+                    // Stopped with this range unserved: not finished, and no live handoff.
+                    return;
+                }
                 break;
             }
 
@@ -347,14 +373,19 @@ pub fn fetch_logs_stream(
                         current_filter.from_block(),
                         current_filter.to_block(),
                         message,
-                        &format!("in {delay:?}"),
+                        delay,
                     );
-                    if !wait_to_retry_pruned_history(delay, config.cancel_token()).await {
-                        break;
+                    tokio::select! {
+                        _ = wait_to_retry_pruned_history(delay, config.cancel_token()) => {}
+                        _ = tx.closed() => return,
                     }
                     continue;
                 }
-                pruned_history_retries = 0;
+                // Only progress ends the wait for history; a resized retry of the same blocks
+                // keeps the backoff.
+                if result.next.from_block() > current_filter.from_block() {
+                    pruned_history_retries = 0;
+                }
 
                 // Useful for occasionally breaking out of temporary limitations or parsing errors
                 // that lock down to a `1` block limitation. Returns back to the original
@@ -898,7 +929,17 @@ async fn parallel_worker(
     let mut pruned_history_retries: u32 = 0;
 
     while current_filter.from_block() <= sub_range_end {
-        if !is_running() || cancel_token.is_cancelled() {
+        if !is_running() || cancel_token.is_cancelled() || tx.is_closed() {
+            if pruned_history_retries > 0 {
+                // Stopped while these blocks were still pruned. A clean final batch would let
+                // the reorder buffer release later sub-ranges past them; an error stops the
+                // consumer.
+                results.push(Err(Box::new(std::io::Error::other(format!(
+                    "fetch_logs: stopped while blocks {}-{} were unavailable (pruned history)",
+                    current_filter.from_block(),
+                    current_filter.to_block()
+                ))) as Box<dyn Error + Send>));
+            }
             break;
         }
 
@@ -987,10 +1028,11 @@ async fn parallel_worker(
                         current_filter.from_block(),
                         current_filter.to_block(),
                         message,
-                        &format!("in {delay:?}"),
+                        delay,
                     );
-                    if !wait_to_retry_pruned_history(delay, &cancel_token).await {
-                        break;
+                    tokio::select! {
+                        _ = wait_to_retry_pruned_history(delay, &cancel_token) => {}
+                        _ = tx.closed() => {}
                     }
                     continue;
                 }
@@ -1075,20 +1117,17 @@ fn pruned_history_retry_delay(retries: u32) -> Duration {
     PRUNED_HISTORY_RETRY_MIN.saturating_mul(1 << retries.min(5)).min(PRUNED_HISTORY_RETRY_MAX)
 }
 
-/// Waits `delay` before a pruned range is asked for again. False when shutdown or
-/// `cancel_token` ended the wait first.
-async fn wait_to_retry_pruned_history(delay: Duration, cancel_token: &CancellationToken) -> bool {
+/// Waits `delay` before a pruned range is asked for again, ending early on shutdown or when
+/// `cancel_token` is cancelled. Callers check those at the top of their loop.
+async fn wait_to_retry_pruned_history(delay: Duration, cancel_token: &CancellationToken) {
     let deadline = Instant::now() + delay;
     loop {
         let now = Instant::now();
-        if now >= deadline {
-            return true;
-        }
-        if !is_running() {
-            return false;
+        if now >= deadline || !is_running() {
+            return;
         }
         tokio::select! {
-            _ = cancel_token.cancelled() => return false,
+            _ = cancel_token.cancelled() => return,
             _ = tokio::time::sleep((deadline - now).min(Duration::from_secs(1))) => {}
         }
     }
@@ -1100,11 +1139,11 @@ fn log_pruned_history(
     from_block: U64,
     to_block: U64,
     message: &str,
-    retry: &str,
+    retry_in: Duration,
 ) {
     error!(
-        "{} - {} - RPC node has no history for blocks {} - {}: \"{}\". Retrying {}. Use an archive RPC for this network, or set start_block at or after the node's earliest available block",
-        info_log_name, status, from_block, to_block, message, retry
+        "{} - {} - RPC node has no history for blocks {} - {}: \"{}\". Retrying in {:?}. Use an RPC that keeps this history (an archive node); a new index can instead set start_block at or after the node's earliest available block",
+        info_log_name, status, from_block, to_block, message, retry_in
     );
 }
 
@@ -1453,6 +1492,10 @@ async fn live_indexing_stream(
     let mut consecutive_latest_block_errors: u32 = 0;
     let mut switch_watcher = EndpointSwitchWatcher::new(cached_provider.as_ref());
     let target_iteration_duration = Duration::from_millis(200);
+    // A window the node answered 4444 (pruned history) for is asked for again once this
+    // passes, not on every poll; head and reorg polling carry on meanwhile.
+    let mut pruned_history_retries: u32 = 0;
+    let mut pruned_history_retry_at: Option<Instant> = None;
 
     // Channel for reth-provided reorg signals (feature-gated, None for HTTP RPC).
     // The spawned task converts ChainStateNotification → ReorgInfo and sends here;
@@ -1483,7 +1526,9 @@ async fn live_indexing_stream(
     loop {
         let iteration_start = Instant::now();
 
-        if !is_running() || cancel_token.is_cancelled() {
+        // A closed consumer is otherwise only noticed on a send, and a window waiting on
+        // pruned history sends nothing.
+        if !is_running() || cancel_token.is_cancelled() || tx.is_closed() {
             break;
         }
 
@@ -1740,6 +1785,13 @@ async fn live_indexing_stream(
                                     safe_block_number
                                 );
                             }
+                        } else if pruned_history_retry_at.is_some_and(|at| Instant::now() < at) {
+                            debug!(
+                                "{} - {} - Waiting to ask again for blocks from {} (pruned history)",
+                                info_log_name,
+                                IndexingEventProgressStatus::live_log(),
+                                from_block
+                            );
                         } else {
                             let contract_address = current_filter.contract_addresses().await;
 
@@ -2036,6 +2088,8 @@ async fn live_indexing_stream(
 
                                         // Clear any remaining references to reduce memory pressure
                                         log_response_to_large_to_block = None;
+                                        pruned_history_retries = 0;
+                                        pruned_history_retry_at = None;
 
                                         if logs_empty {
                                             current_filter = current_filter
@@ -2061,13 +2115,18 @@ async fn live_indexing_stream(
                                     }
                                     Err(err) => {
                                         if let Some(message) = pruned_history_message(&err) {
+                                            let delay =
+                                                pruned_history_retry_delay(pruned_history_retries);
+                                            pruned_history_retries =
+                                                pruned_history_retries.saturating_add(1);
+                                            pruned_history_retry_at = Some(Instant::now() + delay);
                                             log_pruned_history(
                                                 info_log_name,
                                                 IndexingEventProgressStatus::live_log(),
                                                 from_block,
                                                 to_block,
                                                 &message,
-                                                "on the next poll",
+                                                delay,
                                             );
                                         } else if let Some(retry_result) = retry_with_block_range(
                                             info_log_name,
@@ -2548,8 +2607,9 @@ mod tests {
         block_batch_count: Arc<AtomicUsize>,
         // Lowest block whose logs this node still serves; `eth_getLogs` below it answers 4444.
         history_floor: Option<u64>,
-        // Answers to `eth_getLogs`, one per request, before the node serves it normally.
-        scripted_logs_errors: StdMutex<VecDeque<ProviderError>>,
+        // Answers to `eth_getLogs`, one per request (`None` serves it normally), before the
+        // node serves every request normally.
+        scripted_logs_errors: StdMutex<VecDeque<Option<ProviderError>>>,
         // When each `eth_getLogs` arrived, on the tokio clock (paused in most tests).
         request_times: StdMutex<Vec<Instant>>,
     }
@@ -2579,10 +2639,18 @@ mod tests {
 
         /// Fails the next `eth_getLogs` requests with `errors`, in order.
         fn with_logs_errors(self, errors: impl IntoIterator<Item = ProviderError>) -> Self {
+            self.with_logs_answers(errors.into_iter().map(Some))
+        }
+
+        /// Answers the next `eth_getLogs` requests in order: an error, or `None` to serve it.
+        fn with_logs_answers(
+            self,
+            answers: impl IntoIterator<Item = Option<ProviderError>>,
+        ) -> Self {
             self.scripted_logs_errors
                 .lock()
                 .expect("scripted errors mutex poisoned")
-                .extend(errors);
+                .extend(answers);
             self
         }
 
@@ -2679,7 +2747,7 @@ mod tests {
                 .lock()
                 .expect("scripted errors mutex poisoned")
                 .pop_front();
-            if let Some(error) = scripted {
+            if let Some(Some(error)) = scripted {
                 return Err(error);
             }
 
@@ -3601,11 +3669,16 @@ mod tests {
 
     impl CapturedLogs {
         fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+            Self::install_at(tracing::Level::WARN)
+        }
+
+        /// Captures lines at `level` and above.
+        fn install_at(level: tracing::Level) -> (Self, tracing::subscriber::DefaultGuard) {
             let captured = Self::default();
             let subscriber = tracing_subscriber::fmt()
                 .with_writer(captured.clone())
                 .with_ansi(false)
-                .with_max_level(tracing::Level::WARN)
+                .with_max_level(level)
                 .finish();
             (captured, tracing::subscriber::set_default(subscriber))
         }
@@ -4927,10 +5000,16 @@ mod tests {
                 cancel_token.cancel();
             });
 
+            let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
+
             let started = Instant::now();
             let published = run_history(&provider).await;
             let elapsed = started.elapsed();
 
+            assert!(
+                !logs.text().contains("Finished indexing historic events"),
+                "stopped with blocks 100 - 110 unserved, yet reported finished"
+            );
             assert!(elapsed >= cancel_at, "still retrying when cancelled, stopped at {elapsed:?}");
             assert!(
                 elapsed <= cancel_at + Duration::from_secs(1),
@@ -4992,7 +5071,7 @@ mod tests {
                 .lines()
                 .find(|line| line.contains("pruned history unavailable: requested 100"))
                 .unwrap_or_else(|| panic!("no log line carries the node's answer:\n{text}"));
-            for part in [event.as_str(), "100 - 110", "archive", "start_block"] {
+            for part in [event.as_str(), "100 - 110", "archive", "new index", "start_block"] {
                 assert!(line.contains(part), "{part:?} missing from: {line}");
             }
             assert!(
@@ -5041,9 +5120,11 @@ mod tests {
             let published = run_worker(&provider).await;
 
             assert_eq!(provider.ranges(), vec![(100, 500); 15], "every attempt asks for it all");
-            assert!(
-                published.is_empty(),
-                "nothing is published for unserved blocks: {published:?}"
+            // Cancelled while waiting: no logs for unserved blocks, and an error, not a clean
+            // finish, so the reorder buffer cannot release later sub-ranges past them.
+            assert_eq!(
+                published,
+                vec!["error: fetch_logs: stopped while blocks 100-500 were unavailable (pruned history)"]
             );
             assert_paced(&provider);
         }
@@ -5070,27 +5151,207 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn live_refetches_a_pruned_window_whole() {
+            let next_block = tip_block(TIP + 1, B256::repeat_byte(0x42), Bloom::repeat_byte(0xff));
             let provider = Arc::new(
                 node(
                     MockChainProvider::new(1)
-                        .with_blocks(vec![busy_tip()])
+                        .with_blocks(vec![busy_tip(), next_block])
                         .with_logs(vec![tip_log(0)]),
                 )
-                .with_logs_errors([rpc_error(4444, "pruned history unavailable")]),
+                .with_logs_errors((0..3).map(|_| rpc_error(4444, "pruned history unavailable"))),
             );
+            provider.inner.set_head(TIP);
+            // The head moves on while the window waits for its retry.
+            let chain = provider.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                chain.inner.set_head(TIP + 1);
+            });
 
             let (batch, _) =
                 first_live_batch(&provider, stream_filter(TIP - 3), TIP - 4, false, "test").await;
 
             let ranges = provider.ranges();
-            assert_eq!(
-                ranges.get(1),
-                ranges.first(),
-                "the window is fetched again whole: {ranges:?}"
+            assert_eq!(ranges.len(), 4, "{ranges:?}");
+            assert!(
+                ranges.iter().all(|(from, _)| *from == TIP - 3),
+                "every retry starts at the unserved block: {ranges:?}"
             );
-            assert_eq!(ranges.len(), 2, "{ranges:?}");
+            assert_paced(&provider);
+            for (retry, pair) in provider.request_times().windows(2).enumerate() {
+                let (wait, backoff) = (pair[1] - pair[0], Duration::from_secs(1 << retry));
+                assert!(wait >= backoff, "retry {} waited {wait:?}, under {backoff:?}", retry + 1);
+            }
             assert_eq!(batch.from_block, U64::from(TIP - 3));
             assert_eq!(block_and_index(&batch.logs), vec![(Some(TIP), Some(0))]);
+        }
+
+        #[test]
+        fn the_wait_doubles_up_to_thirty_seconds() {
+            let waits: Vec<u64> =
+                (0..8).map(|retry| pruned_history_retry_delay(retry).as_secs()).collect();
+            assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+            assert_eq!(pruned_history_retry_delay(u32::MAX), Duration::from_secs(30));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_keeps_backing_off_across_a_resized_retry() {
+            // An unrelated error between two pruned answers resizes the range but serves
+            // nothing, so the next wait carries on from where the backoff was.
+            let provider = Arc::new(node(MockChainProvider::new(1)).with_logs_errors([
+                pruned_history_error(100, FLOOR),
+                pruned_history_error(100, FLOOR),
+                rpc_error(-32603, "internal error"),
+                pruned_history_error(100, FLOOR),
+            ]));
+
+            run_history(&provider).await;
+
+            let ranges = provider.ranges();
+            assert_eq!(ranges[..4], [(100, 110), (100, 110), (100, 110), (100, 105)]);
+            let times = provider.request_times();
+            let wait = times[4] - times[3];
+            assert!(wait >= Duration::from_secs(4), "third pruned answer waited only {wait:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_starts_the_backoff_over_after_progress() {
+            let provider = Arc::new(node(MockChainProvider::new(1)).with_logs_answers([
+                Some(pruned_history_error(100, FLOOR)),
+                Some(rpc_error(-32603, "internal error")),
+                None,
+                Some(pruned_history_error(106, FLOOR)),
+            ]));
+
+            run_history(&provider).await;
+
+            let ranges = provider.ranges();
+            assert_eq!(ranges[..3], [(100, 110), (100, 110), (100, 105)]);
+            assert_eq!(ranges[3].0, 106, "{ranges:?}");
+            let times = provider.request_times();
+            let wait = times[4] - times[3];
+            assert!(
+                (Duration::from_secs(1)..Duration::from_secs(2)).contains(&wait),
+                "blocks 100 - 105 were served, so the wait starts over at 1s, not {wait:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn parallel_worker_starts_the_backoff_over_after_progress() {
+            let mut log = make_log_at_block(200);
+            log.inner.address = Address::from([1u8; 20]);
+            let provider =
+                Arc::new(node(MockChainProvider::new(1).with_logs(vec![log])).with_logs_answers([
+                    Some(pruned_history_error(100, FLOOR)),
+                    Some(pruned_history_error(100, FLOOR)),
+                    None,
+                    Some(pruned_history_error(201, FLOOR)),
+                ]));
+
+            run_worker(&provider).await;
+
+            let ranges = provider.ranges();
+            assert_eq!(ranges[..4], [(100, 500), (100, 500), (100, 500), (201, 500)]);
+            let times = provider.request_times();
+            let wait = times[4] - times[3];
+            assert!(
+                (Duration::from_secs(1)..Duration::from_secs(2)).contains(&wait),
+                "blocks 100 - 200 were served, so the wait starts over at 1s, not {wait:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_worker_stops_waiting_once_its_consumer_is_gone() {
+            let provider = pruned_node(1_000);
+            let config = history_config(provider.clone()).await;
+            let (tx, rx) = mpsc::channel(4);
+            let worker = tokio::spawn(parallel_worker(
+                config,
+                WorkerState {
+                    sequence_id: 0,
+                    filter: make_address_filter(),
+                    max_block_range_limitation: None,
+                    original_max_limit: None,
+                },
+                tx,
+                provider.cancel_token.clone(),
+                Arc::new(AdaptiveConcurrency::new(1, 1, 1)),
+                Arc::new(AtomicUsize::new(1)),
+                Arc::new(Notify::new()),
+            ));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let requests = provider.ranges().len();
+
+            drop(rx);
+
+            tokio::time::timeout(Duration::from_secs(1), worker)
+                .await
+                .expect("the worker stops once nothing can receive its blocks")
+                .expect("the worker does not panic");
+            assert_eq!(provider.ranges().len(), requests, "asked again with no consumer left");
+        }
+
+        /// Historical-only stream over blocks 100..=2099 split across two parallel workers:
+        /// 100..=1099 and 1100..=2099.
+        async fn parallel_history_config(
+            provider: Arc<RecordingLiveProvider>,
+        ) -> Arc<EventProcessingConfig> {
+            let mut config = history_config(provider).await;
+            if let EventProcessingConfig::ContractEventProcessing(contract_config) =
+                Arc::get_mut(&mut config).unwrap()
+            {
+                contract_config.end_block = U64::from(2099);
+                contract_config.config.fetch_concurrency = Some(2);
+            }
+            config
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_backfill_stops_once_its_consumer_is_gone() {
+            let provider = Arc::new(node(MockChainProvider::new(1)).with_history_floor(1100));
+            let stream = fetch_logs_stream(
+                parallel_history_config(provider.clone()).await,
+                false,
+                None,
+                None,
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let requests = provider.ranges();
+
+            drop(stream);
+            tokio::time::sleep(Duration::from_secs(120)).await;
+
+            assert_eq!(provider.ranges(), requests, "asked again with no consumer left");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_backfill_stopped_on_a_pruned_range_publishes_nothing_past_it() {
+            // Blocks below 1100 are pruned: the first worker waits, the second is served.
+            let provider = Arc::new(
+                node(MockChainProvider::new(1).with_logs(vec![make_log_at_block(1500)]))
+                    .with_history_floor(1100),
+            );
+            let cancel_token = provider.cancel_token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                cancel_token.cancel();
+            });
+            let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
+            let config = parallel_history_config(provider.clone()).await;
+
+            let published: Vec<String> =
+                fetch_logs_stream(config, false, None, None).map(describe).collect().await;
+
+            assert!(provider.ranges().contains(&(1100, 2099)), "{:?}", provider.ranges());
+            assert_eq!(
+                published,
+                vec!["error: fetch_logs: stopped while blocks 100-1099 were unavailable (pruned history)"],
+                "nothing past the unserved blocks reaches the consumer"
+            );
+            assert!(
+                !logs.text().contains("Finished parallel indexing historic events"),
+                "stopped with blocks 100 - 1099 unserved, yet reported finished"
+            );
         }
     }
 }
