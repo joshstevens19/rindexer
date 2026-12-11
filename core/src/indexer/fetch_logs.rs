@@ -2357,6 +2357,28 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use tracing_subscriber::fmt::MakeWriter;
 
+    /// What a node answers for blocks whose history it pruned: execution-apis code 4444,
+    /// worded the way reth words it.
+    fn pruned_history_payload(
+        requested: u64,
+        earliest_available: u64,
+    ) -> alloy::rpc::json_rpc::ErrorPayload {
+        alloy::rpc::json_rpc::ErrorPayload {
+            code: 4444,
+            message: format!(
+                "pruned history unavailable: requested {requested}, earliest available {earliest_available}"
+            )
+            .into(),
+            data: None,
+        }
+    }
+
+    fn pruned_history_error(requested: u64, earliest_available: u64) -> ProviderError {
+        ProviderError::RequestFailed(alloy::transports::RpcError::ErrorResp(
+            pruned_history_payload(requested, earliest_available),
+        ))
+    }
+
     #[derive(Debug)]
     struct RecordingLiveProvider {
         inner: MockChainProvider,
@@ -2373,6 +2395,8 @@ mod tests {
         head_polls_before_failure: Option<usize>,
         head_polls: AtomicUsize,
         block_batch_count: Arc<AtomicUsize>,
+        // Lowest block whose logs this node still serves; `eth_getLogs` below it answers 4444.
+        history_floor: Option<u64>,
     }
 
     impl RecordingLiveProvider {
@@ -2392,7 +2416,15 @@ mod tests {
                 head_polls_before_failure: None,
                 head_polls: AtomicUsize::new(0),
                 block_batch_count: Arc::new(AtomicUsize::new(0)),
+                history_floor: None,
             }
+        }
+
+        /// A node that has pruned history below `floor`, like a non-archive node after
+        /// history expiry.
+        fn with_history_floor(mut self, floor: u64) -> Self {
+            self.history_floor = Some(floor);
+            self
         }
 
         /// A provider over `inner` with its own range recorder and cancellation token.
@@ -2469,6 +2501,11 @@ mod tests {
                     "block not found for eth_getLogs, requested toBlock 603 is not yet available"
                         .to_string(),
                 ));
+            }
+
+            let from_block = event_filter.from_block().to::<u64>();
+            if let Some(floor) = self.history_floor.filter(|floor| from_block < *floor) {
+                return Err(pruned_history_error(from_block, floor));
             }
 
             self.inner.get_logs(event_filter).await
@@ -4542,6 +4579,118 @@ mod tests {
             assert!(result.is_none(), "no logs emitted for inverted range");
             let next = next.expect("self-correction returns a fixed next filter");
             assert_eq!(next.next.from_block(), U64::from(200));
+        }
+    }
+
+    /// Issue #348: a node that pruned history answers `eth_getLogs` below its floor with
+    /// `4444 pruned history unavailable` (geth, reth and Nethermind; Erigon uses -32000).
+    mod pruned_history {
+        use super::*;
+
+        const FLOOR: u64 = 15_500_000;
+
+        /// Historical-only stream over blocks 100..=110, all below the node's history floor.
+        async fn pruned_history_config(
+            provider: Arc<RecordingLiveProvider>,
+        ) -> Arc<EventProcessingConfig> {
+            let cancel_token = provider.cancel_token.clone();
+            let mut config =
+                make_live_timestamp_config(provider.clone(), provider, cancel_token).await;
+            if let EventProcessingConfig::ContractEventProcessing(contract_config) =
+                Arc::get_mut(&mut config).unwrap()
+            {
+                contract_config.live_indexing = false;
+                contract_config.timestamps = false;
+            }
+            config
+        }
+
+        fn pruned_node(requests: usize) -> Arc<RecordingLiveProvider> {
+            let mut provider = RecordingLiveProvider::recording(MockChainProvider::new(1))
+                .with_history_floor(FLOOR);
+            provider.cancel_after_requests = requests;
+            Arc::new(provider)
+        }
+
+        #[tokio::test]
+        async fn pruned_history_is_not_read_as_a_block_range_hint() {
+            let error = pruned_history_error(100, FLOOR);
+
+            let retry =
+                retry_with_block_range("test", &error, U64::from(100), U64::from(5_100), None)
+                    .await;
+
+            assert!(retry.is_none(), "a smaller range cannot bring pruned blocks back: {retry:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn sequential_history_does_not_shrink_a_pruned_range() {
+            let provider = pruned_node(12);
+            let config = pruned_history_config(provider.clone()).await;
+
+            let _ = fetch_logs_stream(config, false, None, None).collect::<Vec<_>>().await;
+
+            let ranges = provider.ranges();
+            assert!(
+                ranges.iter().all(|range| *range == (100, 110)),
+                "the pruned range was re-requested as smaller ranges: {ranges:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn sequential_history_does_not_hot_loop_on_a_pruned_node() {
+            let provider = pruned_node(12);
+            let config = pruned_history_config(provider.clone()).await;
+
+            let started = Instant::now();
+            let results = fetch_logs_stream(config, false, None, None).collect::<Vec<_>>().await;
+            let elapsed = started.elapsed();
+
+            let reported = results.iter().any(|result| {
+                result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.to_string().contains("pruned history unavailable"))
+            });
+            assert!(
+                reported || elapsed >= Duration::from_secs(1),
+                "{} eth_getLogs calls in {elapsed:?} and no error reached the consumer",
+                provider.ranges().len()
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn parallel_worker_failure_names_pruned_history() {
+            let (provider, asserter) = JsonRpcCachedProvider::mock_with_asserter(1);
+            for _ in 0..64 {
+                asserter.push_failure(pruned_history_payload(100, FLOOR));
+            }
+            let config = make_parallel_worker_config(provider).await;
+            let (tx, mut rx) = mpsc::channel(4);
+
+            parallel_worker(
+                config,
+                WorkerState {
+                    sequence_id: 0,
+                    filter: make_address_filter(),
+                    max_block_range_limitation: None,
+                    original_max_limit: None,
+                },
+                tx,
+                CancellationToken::new(),
+                Arc::new(AdaptiveConcurrency::new(1, 1, 1)),
+                Arc::new(AtomicUsize::new(1)),
+                Arc::new(Notify::new()),
+            )
+            .await;
+
+            let batch = rx.recv().await.expect("the worker reports its sub-range");
+            let error =
+                batch.results.into_iter().find_map(Result::err).expect("the pruned range fails");
+            assert!(
+                error.to_string().contains("pruned history unavailable"),
+                "the consumer is not told why the range failed: {error}"
+            );
         }
     }
 }
