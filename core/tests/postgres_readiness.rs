@@ -2,9 +2,11 @@
 //! `PostgresClient::is_ready` — the probe `rindexer start` uses to wait for the
 //! docker-compose Postgres container (#230).
 //!
-//! The SQLSTATE cases use an in-process fake server; the rest requires Docker
+//! The SQLSTATE and silent-server cases use an in-process fake server; the rest requires Docker
 //! (testcontainers). Mutates process-global `DATABASE_URL` —
 //! safe under `cargo nextest` (process per test), which is what CI runs.
+
+use std::time::{Duration, Instant};
 
 use rindexer::PostgresClient;
 use testcontainers::runners::AsyncRunner;
@@ -65,4 +67,24 @@ async fn starting_up_is_not_ready_but_login_rejection_is() {
 
     std::env::set_var("DATABASE_URL", rejecting_server("28P01").await);
     assert!(PostgresClient::is_ready().await);
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_is_not_ready_within_three_seconds() {
+    // Accepts connections and never replies, like a half-open or stalled server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    std::env::set_var("DATABASE_URL", format!("postgresql://postgres:postgres@{addr}/postgres"));
+
+    let started = Instant::now();
+    assert!(!PostgresClient::is_ready().await);
+    // Capped at 3s like `pg_isready`, well before the 5s connect timeout in `new()`.
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(4500), "probe took {elapsed:?}");
 }
