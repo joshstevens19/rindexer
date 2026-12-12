@@ -2836,6 +2836,9 @@ mod tests {
 
             let from_block = event_filter.from_block().to::<u64>();
             if let Some(floor) = self.history_floor.filter(|floor| from_block < *floor) {
+                // `fetch_update` is deprecated from Rust 1.99 and `try_update` is missing before
+                // it; same as `task_tracker::indexing_event_processed`.
+                #[allow(deprecated)]
                 let pruned = self
                     .history_floor_answers
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
