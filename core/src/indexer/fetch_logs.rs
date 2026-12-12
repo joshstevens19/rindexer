@@ -1548,8 +1548,16 @@ async fn live_indexing_stream(
                         );
                     }
 
-                    let latest_block_number = log_response_to_large_to_block
-                        .unwrap_or(U64::from(latest_block.header.number));
+                    // A bloom skip can advance the cursor without a successful get_logs.
+                    // The retry ceiling applies only until the cursor passes it.
+                    let head = U64::from(latest_block.header.number);
+                    if log_response_to_large_to_block
+                        .is_some_and(|cap| current_filter.from_block() > cap)
+                    {
+                        log_response_to_large_to_block = None;
+                    }
+                    let latest_block_number =
+                        log_response_to_large_to_block.map_or(head, |cap| cap.min(head));
 
                     // A reduced retry ceiling can equal `last_seen_block_number` while the
                     // filter cursor is still behind it. Only declare the stream caught up when
@@ -4031,6 +4039,282 @@ mod tests {
         assert_eq!(counter(&SHARED_TIP_LOGS_BLOCKS_TOTAL, &[net, "ready"]), 1.0);
         assert!(matches!(tip_logs.lookup(TIP, TIP, tip_hash()), TipLookup::ServeTip(_)));
         assert!(provider.ranges().is_empty());
+    }
+
+    // --- live request cap (log_response_to_large_to_block) tests ---
+
+    /// Provider for the live-loop cap tests, scripted call by call: successive
+    /// get_latest_block calls answer the next head in `heads` (the last one
+    /// repeats) as a block whose logs bloom holds nothing, successive get_logs
+    /// calls take the next answer in `logs` (an empty result once they run out),
+    /// and every requested range is recorded.
+    #[derive(Debug)]
+    struct ScriptedLiveProvider {
+        inner: MockChainProvider,
+        heads: StdMutex<VecDeque<u64>>,
+        logs: StdMutex<VecDeque<Result<Vec<Log>, ProviderError>>>,
+        requested: StdMutex<Vec<(u64, u64)>>,
+    }
+
+    impl ScriptedLiveProvider {
+        fn new(heads: &[u64], logs: Vec<Result<Vec<Log>, ProviderError>>) -> Self {
+            Self {
+                inner: MockChainProvider::new(1),
+                heads: StdMutex::new(heads.iter().copied().collect()),
+                logs: StdMutex::new(logs.into()),
+                requested: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn requested(&self) -> Vec<(u64, u64)> {
+            self.requested.lock().expect("requested ranges mutex poisoned").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChainProvider for ScriptedLiveProvider {
+        fn chain(&self) -> alloy_chains::Chain {
+            self.inner.chain()
+        }
+
+        fn max_block_range(&self) -> Option<U64> {
+            self.inner.max_block_range()
+        }
+
+        fn chain_state_notification(
+            &self,
+        ) -> Option<tokio::sync::broadcast::Sender<crate::notifications::ChainStateNotification>>
+        {
+            None
+        }
+
+        async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError> {
+            let mut heads = self.heads.lock().expect("heads mutex poisoned");
+            let head = if heads.len() > 1 { heads.pop_front() } else { heads.front().copied() };
+            Ok(head.map(|number| Arc::new(make_block(number))))
+        }
+
+        async fn get_block_number(&self) -> Result<U64, ProviderError> {
+            self.inner.get_block_number().await
+        }
+
+        async fn get_logs(
+            &self,
+            event_filter: &RindexerEventFilter,
+        ) -> Result<Vec<Log>, ProviderError> {
+            self.requested
+                .lock()
+                .expect("requested ranges mutex poisoned")
+                .push((event_filter.from_block().to::<u64>(), event_filter.to_block().to::<u64>()));
+            self.logs.lock().expect("logs mutex poisoned").pop_front().unwrap_or(Ok(Vec::new()))
+        }
+
+        async fn get_block_by_number_batch(
+            &self,
+            block_numbers: &[U64],
+            include_txs: bool,
+        ) -> Result<Vec<AnyRpcBlock>, ProviderError> {
+            self.inner.get_block_by_number_batch(block_numbers, include_txs).await
+        }
+
+        async fn get_block_by_number_batch_with_size(
+            &self,
+            block_numbers: &[U64],
+            include_txs: bool,
+            rpc_batch_size: Option<usize>,
+        ) -> Result<Vec<AnyRpcBlock>, ProviderError> {
+            self.inner
+                .get_block_by_number_batch_with_size(block_numbers, include_txs, rpc_batch_size)
+                .await
+        }
+
+        async fn get_tx_receipts_batch(
+            &self,
+            hashes: &[TxHash],
+        ) -> Result<Vec<AnyTransactionReceipt>, ProviderError> {
+            self.inner.get_tx_receipts_batch(hashes).await
+        }
+
+        async fn trace_block(
+            &self,
+            block_number: U64,
+        ) -> Result<Vec<LocalizedTransactionTrace>, ProviderError> {
+            self.inner.trace_block(block_number).await
+        }
+
+        async fn debug_trace_block_by_number(
+            &self,
+            block_number: U64,
+        ) -> Result<Vec<LocalizedTransactionTrace>, ProviderError> {
+            self.inner.debug_trace_block_by_number(block_number).await
+        }
+
+        async fn eth_call(
+            &self,
+            to: Address,
+            data: Bytes,
+            block_number: u64,
+        ) -> Result<String, ProviderError> {
+            self.inner.eth_call(to, data, block_number).await
+        }
+
+        async fn eth_call_latest(&self, to: Address, data: Bytes) -> Result<String, ProviderError> {
+            self.inner.eth_call_latest(to, data).await
+        }
+    }
+
+    fn head_gate_refusal(lo: u64, hi: u64, best: Option<u64>) -> ProviderError {
+        let mut message = format!("no upstream has reached block {hi} yet");
+        if let Some(best) = best {
+            message.push_str(&format!("; this block range should work: [{lo:#x}, {best:#x}]"));
+        }
+        ProviderError::CustomError(message)
+    }
+
+    /// Runs the live loop from `last_seen` with its cursor at `from`
+    /// (max_block_range 10, no reorg distance, no timestamps) and returns the
+    /// ranges it hands to the stream, in order, until one ends at `until` or
+    /// later, or until 60 s of paused time have passed.
+    async fn live_ranges_until(
+        provider: Arc<ScriptedLiveProvider>,
+        last_seen: u64,
+        from: u64,
+        until: u64,
+        disable_logs_bloom_checks: bool,
+    ) -> Vec<(u64, u64)> {
+        let cancel_token = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel::<Result<FetchLogsResult, Box<dyn Error + Send>>>(4);
+        let block_clock = BlockClock::new(None, None, provider.clone());
+        let registry = EventCallbackRegistry::default();
+        let consumer_cancel = cancel_token.clone();
+        // The consumer owns the receiver: when it returns, a send still waiting in
+        // the loop fails and ends the loop, and the cancel ends it otherwise.
+        let consumer = async move {
+            let mut delivered = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(60), async {
+                while let Some(Ok(result)) = rx.recv().await {
+                    let range = (result.from_block.to::<u64>(), result.to_block.to::<u64>());
+                    delivered.push(range);
+                    if range.1 >= until {
+                        break;
+                    }
+                }
+            })
+            .await;
+            consumer_cancel.cancel();
+            delivered
+        };
+        let ((), delivered) = tokio::join!(
+            live_indexing_stream(
+                false,
+                block_clock,
+                provider,
+                &tx,
+                U64::from(last_seen),
+                &B256::ZERO,
+                &U64::ZERO,
+                RindexerEventFilter::empty_for_test()
+                    .set_from_block(U64::from(from))
+                    .set_to_block(U64::from(from)),
+                "test",
+                "test",
+                disable_logs_bloom_checks,
+                Some(U64::from(10)),
+                cancel_token,
+                None,
+                #[cfg(feature = "postgres")]
+                None,
+                #[cfg(feature = "clickhouse")]
+                None,
+                &registry,
+                None,
+            ),
+            consumer,
+        );
+        delivered
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_cap_passed_by_the_bloom_shortcut_does_not_stop_the_loop() {
+        const C: u64 = 100;
+        let provider = Arc::new(ScriptedLiveProvider::new(
+            &[C + 1, C, C + 1, C + 2, C + 3],
+            vec![Err(head_gate_refusal(C, C + 1, Some(C)))],
+        ));
+
+        let delivered = live_ranges_until(provider.clone(), C - 1, C, C + 3, false).await;
+
+        let requested = provider.requested();
+        assert_eq!(requested.first(), Some(&(C, C + 1)), "the refused request");
+        assert_eq!(delivered.first(), Some(&(C, C)), "block C passed by the bloom shortcut");
+        assert!(
+            delivered.last().is_some_and(|range| range.1 >= C + 3),
+            "the loop must follow the head past the capped block {C}: delivered {delivered:?}, \
+             requested {requested:?}",
+        );
+    }
+
+    /// The cap can also land on last_seen while the cursor is still behind it: an
+    /// answer whose last log sits below the range end leaves the cursor at that
+    /// block + 1 ([96, 105] answered with its last log at 100: last_seen 105,
+    /// cursor 101), and the refusal of the next range hints exactly [101, 105].
+    /// Upstream #465 (v0.43.1) fixed this one; the guard shows the cap change
+    /// keeps it: the capped range is asked for, then the head is followed.
+    #[tokio::test(start_paused = true)]
+    async fn live_cap_equal_to_last_seen_with_the_cursor_behind_is_fetched() {
+        let provider = Arc::new(ScriptedLiveProvider::new(
+            &[105, 107],
+            vec![Ok(vec![make_log_at_block(100)]), Err(head_gate_refusal(101, 107, Some(105)))],
+        ));
+
+        let delivered = live_ranges_until(provider.clone(), 95, 96, 107, true).await;
+
+        assert_eq!(
+            provider.requested(),
+            vec![(96, 105), (101, 107), (101, 105), (106, 107)],
+            "after the hint the loop must ask for the capped range, then follow the head; \
+             delivered {delivered:?}",
+        );
+    }
+
+    /// A cap only ever lowers the window: a refused single block with no hint
+    /// leaves the halved-range retry at from + 2, above the head the loop just
+    /// read. the old loop takes the cap for the head and asks for [300, 302] with the
+    /// head at 300, blocks no provider has yet.
+    #[tokio::test(start_paused = true)]
+    async fn live_cap_above_the_head_does_not_widen_the_request() {
+        let provider = Arc::new(ScriptedLiveProvider::new(
+            &[300, 300, 301],
+            vec![Err(head_gate_refusal(300, 300, None))],
+        ));
+
+        let delivered = live_ranges_until(provider.clone(), 299, 300, 301, true).await;
+
+        assert_eq!(
+            provider.requested(),
+            vec![(300, 300), (300, 300), (301, 301)],
+            "the retry must stay at or below the head; delivered {delivered:?}",
+        );
+    }
+
+    /// Without a cap the loop keeps the same pace: after an answer whose last log
+    /// sits below the range end it asks for the rest of that range at once
+    /// (upstream #465), then waits for the head to move.
+    #[tokio::test(start_paused = true)]
+    async fn live_without_a_cap_keeps_the_upstream_pace_after_a_partial_answer() {
+        let provider = Arc::new(ScriptedLiveProvider::new(
+            &[105, 105, 105, 107],
+            vec![Ok(vec![make_log_at_block(100)])],
+        ));
+
+        let delivered = live_ranges_until(provider.clone(), 95, 96, 107, true).await;
+
+        assert_eq!(
+            provider.requested(),
+            vec![(96, 105), (101, 105), (106, 107)],
+            "the rest of the answered range once, then nothing until the head moves; \
+             delivered {delivered:?}",
+        );
     }
 
     // --- retry_with_block_range tests ---
