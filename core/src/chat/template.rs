@@ -53,7 +53,11 @@ impl Template {
             let value = current.get(key)?;
             current = value;
         }
-        Some(current.to_string().replace('"', ""))
+        match current {
+            // Insert strings as they are: their JSON form escapes `"`, `\` and control characters.
+            Value::String(value) => Some(value.clone()),
+            _ => Some(current.to_string().replace('"', "")),
+        }
     }
 
     fn evaluate_function(&self, function_call: &str, event_data: &Value) -> Option<String> {
@@ -111,6 +115,25 @@ mod tests {
 
         let data = json!({ "value": "123456789012345678901234" });
         assert_eq!(render("{{format_value(value, 18)}}", data), "123456.789012345678901234");
+    }
+
+    #[test]
+    fn string_values_are_inserted_verbatim() {
+        let data = json!({
+            "name": "say \"gm\"",
+            "path": "C:\\vault",
+            "memo": "line 1\nline 2",
+        });
+        assert_eq!(render("{{name}}", data.clone()), "say \"gm\"");
+        assert_eq!(render("{{path}}", data.clone()), "C:\\vault");
+        assert_eq!(render("{{memo}}", data), "line 1\nline 2");
+    }
+
+    #[test]
+    fn non_string_values_keep_their_rendering() {
+        let data =
+            json!({ "flag": true, "count": 7, "ids": ["1", "2"], "nested": { "to": "0xabc" } });
+        assert_eq!(render("{{flag}} {{count}} {{ids}} {{nested.to}}", data), "true 7 [1,2] 0xabc");
     }
 
     #[test]
