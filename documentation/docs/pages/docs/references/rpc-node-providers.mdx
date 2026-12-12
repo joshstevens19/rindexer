@@ -51,7 +51,7 @@ RPC node has no history for blocks <from> - <to>: "<node message>". Retrying in 
 
 Live indexing waits the same way before asking again from the same block (the live loop of contracts using `dependency_events` keeps its usual
 200ms retry). Some load-balanced public RPCs mix archive and pruned nodes, so a later attempt can succeed. If the error keeps
-repeating, point the network's `rpc` at an archive node. Moving `start_block` past the pruned blocks only helps an index
+repeating, point the network's `rpc` at an archive node and restart rindexer. Moving `start_block` past the pruned blocks only helps an index
 with no saved progress: once rindexer has indexed some blocks, it resumes from where it stopped.
 
 :::warning

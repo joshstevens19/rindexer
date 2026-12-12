@@ -146,6 +146,9 @@ pub fn fetch_logs_stream(
 
                 let (worker_tx, mut worker_rx) =
                     mpsc::channel::<SequencedFetchBatch>(effective_concurrency * 2);
+                // The dispatcher's sub-range count; the backfill is finished only once each of
+                // them was delivered complete.
+                let sub_ranges = total_blocks.div_ceil(chunk_size);
 
                 let active_workers = Arc::new(AtomicUsize::new(0));
                 let worker_done_notify = Arc::new(tokio::sync::Notify::new());
@@ -249,8 +252,13 @@ pub fn fetch_logs_stream(
                                 return false;
                             }
                         }
+                        if buffer.halted() {
+                            return false;
+                        }
                     }
-                    true
+                    // The workers are gone. A dispatcher that stopped early, or a worker whose
+                    // final batch was lost, leaves sub-ranges undelivered.
+                    buffer.next_expected() == sub_ranges
                 });
 
                 if let Err(e) = dispatcher_handle.await {
@@ -261,7 +269,10 @@ pub fn fetch_logs_stream(
                     // A sub-range ended in an error (or the consumer is gone), so blocks were
                     // left unindexed: not finished, and no live handoff.
                     Ok(false) => return,
-                    Err(e) => error!("{} - Reorder task failed: {:?}", config.info_log_name(), e),
+                    Err(e) => {
+                        error!("{} - Reorder task failed: {:?}", config.info_log_name(), e);
+                        return;
+                    }
                 }
 
                 info!(
@@ -762,6 +773,10 @@ struct SequencedFetchBatch {
     sequence_id: u64,
     results: Vec<Result<FetchLogsResult, Box<dyn Error + Send>>>,
     is_final: bool,
+    /// On the final batch: whether the worker covered its whole sub-range. One that stopped
+    /// early (shutdown, cancellation, a closed consumer, an error) sends `false`, and the
+    /// reorder buffer releases nothing after it.
+    complete: bool,
 }
 
 /// In-order delivery buffer for parallel-worker batches.
@@ -781,19 +796,28 @@ struct SequencedFetchBatch {
 struct ReorderBuffer {
     next_expected: u64,
     pending: BTreeMap<u64, PendingSlot>,
+    /// Set once an incomplete sub-range is delivered: everything after it stays held back.
+    halted: bool,
 }
 
 struct PendingSlot {
     batches: Vec<SequencedFetchBatch>,
     finalized: bool,
+    complete: bool,
 }
 
 impl ReorderBuffer {
     fn new() -> Self {
-        Self { next_expected: 0, pending: BTreeMap::new() }
+        Self { next_expected: 0, pending: BTreeMap::new(), halted: false }
     }
 
-    #[cfg(test)]
+    /// True once a sub-range ended without covering all its blocks; later ones are never
+    /// released, so they cannot be indexed (and checkpointed) past the gap.
+    fn halted(&self) -> bool {
+        self.halted
+    }
+
+    /// The first sub-range not yet delivered complete.
     fn next_expected(&self) -> u64 {
         self.next_expected
     }
@@ -810,32 +834,41 @@ impl ReorderBuffer {
         batch: SequencedFetchBatch,
     ) -> Vec<Result<FetchLogsResult, Box<dyn Error + Send>>> {
         let mut out = Vec::new();
+        if self.halted {
+            return out;
+        }
         let sid = batch.sequence_id;
-        let is_final = batch.is_final;
+        let finished = batch.is_final.then_some(batch.complete);
 
         if sid == self.next_expected {
             out.extend(batch.results);
 
-            if is_final {
+            // Advance past each finished sub-range, stopping at one that is still running
+            // or that ended incomplete.
+            let mut finished = finished;
+            while let Some(complete) = finished {
+                if !complete {
+                    self.halted = true;
+                    break;
+                }
                 self.next_expected = self.next_expected.saturating_add(1);
-                while let Some(slot) = self.pending.remove(&self.next_expected) {
+                finished = None;
+                if let Some(slot) = self.pending.remove(&self.next_expected) {
                     for b in slot.batches {
                         out.extend(b.results);
                     }
-                    if slot.finalized {
-                        self.next_expected = self.next_expected.saturating_add(1);
-                    } else {
-                        break;
-                    }
+                    finished = slot.finalized.then_some(slot.complete);
                 }
             }
         } else {
-            let slot = self
-                .pending
-                .entry(sid)
-                .or_insert_with(|| PendingSlot { batches: Vec::new(), finalized: false });
-            if is_final {
+            let slot = self.pending.entry(sid).or_insert_with(|| PendingSlot {
+                batches: Vec::new(),
+                finalized: false,
+                complete: false,
+            });
+            if let Some(complete) = finished {
                 slot.finalized = true;
+                slot.complete = complete;
             }
             slot.batches.push(batch);
         }
@@ -875,6 +908,7 @@ impl Drop for WorkerDropGuard {
                     "worker panicked or was cancelled without sending results",
                 )) as Box<dyn Error + Send>)],
                 is_final: true,
+                complete: false,
             };
             if self.tx.try_send(error_batch).is_err() {
                 error!(
@@ -928,22 +962,24 @@ async fn parallel_worker(
     let mut last_range: Option<(U64, U64)> = None;
     let mut pruned_history_retries: u32 = 0;
 
+    // Whether every block of the sub-range was fetched; a stop or error leaves it false, so
+    // the final batch holds back the sub-ranges after this one.
+    let mut complete = false;
+
     while current_filter.from_block() <= sub_range_end {
         if !is_running() || cancel_token.is_cancelled() || tx.is_closed() {
-            if pruned_history_retries > 0 {
-                // Stopped while these blocks were still pruned. A clean final batch would let
-                // the reorder buffer release later sub-ranges past them; an error stops the
-                // consumer.
-                results.push(Err(Box::new(std::io::Error::other(format!(
-                    "fetch_logs: stopped while blocks {}-{} were unavailable (pruned history)",
-                    current_filter.from_block(),
-                    current_filter.to_block()
-                ))) as Box<dyn Error + Send>));
-            }
             break;
         }
 
-        controller.wait_for_backoff().await;
+        // A stop during the backoff must not be followed by another request.
+        tokio::select! {
+            _ = controller.wait_for_backoff() => {}
+            _ = cancel_token.cancelled() => {}
+            _ = tx.closed() => {}
+        }
+        if !is_running() || cancel_token.is_cancelled() || tx.is_closed() {
+            break;
+        }
 
         let switches_before = cached_provider.endpoint_switches();
         let (maybe_result, next_state, error_kind) = fetch_logs_once(
@@ -1002,6 +1038,7 @@ async fn parallel_worker(
                             sequence_id: state.sequence_id,
                             results: std::mem::take(&mut results),
                             is_final: false,
+                            complete: false,
                         })
                         .await
                         .is_err()
@@ -1066,13 +1103,22 @@ async fn parallel_worker(
                     next.max_block_range_limitation
                 };
             }
-            None => break,
+            // `fetch_logs_once` has no next range once the sub-range is covered.
+            None => {
+                complete = true;
+                break;
+            }
         }
     }
 
     // Send final batch (may be empty, but must carry is_final=true)
     let _ = tx
-        .send(SequencedFetchBatch { sequence_id: state.sequence_id, results, is_final: true })
+        .send(SequencedFetchBatch {
+            sequence_id: state.sequence_id,
+            results,
+            is_final: true,
+            complete: complete || current_filter.from_block() > sub_range_end,
+        })
         .await;
     guard.sent = true;
     // Counter release + notify happen in WorkerDropGuard::drop when `guard`
@@ -1145,6 +1191,19 @@ fn log_pruned_history(
         "{} - {} - RPC node has no history for blocks {} - {}: \"{}\". Retrying in {:?}. Use an RPC that keeps this history (an archive node); a new index can instead set start_block at or after the node's earliest available block",
         info_log_name, status, from_block, to_block, message, retry_in
     );
+}
+
+/// Moves the live cursor back to a reorg's first block, never forward: blocks before it that
+/// are still unserved (a window waiting on pruned history) must be fetched, not skipped.
+fn rewind_to_fork(
+    filter: RindexerEventFilter,
+    last_seen_block_number: U64,
+    fork_block: u64,
+) -> (RindexerEventFilter, U64) {
+    let fork_block = U64::from(fork_block);
+    let from_block = filter.from_block().min(fork_block);
+    let last_seen = last_seen_block_number.min(fork_block.saturating_sub(U64::from(1)));
+    (filter.set_from_block(from_block), last_seen)
 }
 
 fn classify_fetch_error(err: &ProviderError) -> FetchErrorKind {
@@ -1600,8 +1659,8 @@ async fn live_indexing_stream(
                 }))
                 .await;
 
-            current_filter = current_filter.set_from_block(U64::from(fork_block));
-            last_seen_block_number = U64::from(fork_block.saturating_sub(1));
+            (current_filter, last_seen_block_number) =
+                rewind_to_fork(current_filter, last_seen_block_number, fork_block);
             continue;
         }
 
@@ -1692,9 +1751,11 @@ async fn live_indexing_stream(
                                 if let Some(tip_logs) = tip_logs.as_deref() {
                                     tip_logs.invalidate_from(fork_point);
                                 }
-                                current_filter =
-                                    current_filter.set_from_block(U64::from(fork_point));
-                                last_seen_block_number = U64::from(fork_point.saturating_sub(1));
+                                (current_filter, last_seen_block_number) = rewind_to_fork(
+                                    current_filter,
+                                    last_seen_block_number,
+                                    fork_point,
+                                );
                                 continue;
                             }
                             Ok(None) => {}
@@ -2607,6 +2668,11 @@ mod tests {
         block_batch_count: Arc<AtomicUsize>,
         // Lowest block whose logs this node still serves; `eth_getLogs` below it answers 4444.
         history_floor: Option<u64>,
+        // How many more 4444 answers the floor gives before those blocks are served too.
+        history_floor_answers: AtomicUsize,
+        // Chain notifications (reth ExEx style) the live loop subscribes to, if any.
+        chain_notifications:
+            Option<tokio::sync::broadcast::Sender<crate::notifications::ChainStateNotification>>,
         // Answers to `eth_getLogs`, one per request (`None` serves it normally), before the
         // node serves every request normally.
         scripted_logs_errors: StdMutex<VecDeque<Option<ProviderError>>>,
@@ -2632,6 +2698,8 @@ mod tests {
                 head_polls: AtomicUsize::new(0),
                 block_batch_count: Arc::new(AtomicUsize::new(0)),
                 history_floor: None,
+                history_floor_answers: AtomicUsize::new(usize::MAX),
+                chain_notifications: None,
                 scripted_logs_errors: StdMutex::new(VecDeque::new()),
                 request_times: StdMutex::new(Vec::new()),
             }
@@ -2663,6 +2731,21 @@ mod tests {
         fn with_history_floor(mut self, floor: u64) -> Self {
             self.history_floor = Some(floor);
             self
+        }
+
+        fn with_chain_notifications(
+            mut self,
+            sender: tokio::sync::broadcast::Sender<crate::notifications::ChainStateNotification>,
+        ) -> Self {
+            self.chain_notifications = Some(sender);
+            self
+        }
+
+        /// `with_history_floor` for the first `answers` requests below it, like a pool whose
+        /// later requests reach an archive backend.
+        fn with_history_floor_for(self, floor: u64, answers: usize) -> Self {
+            self.history_floor_answers.store(answers, Ordering::SeqCst);
+            self.with_history_floor(floor)
         }
 
         /// A provider over `inner` with its own range recorder and cancellation token.
@@ -2700,7 +2783,7 @@ mod tests {
             &self,
         ) -> Option<tokio::sync::broadcast::Sender<crate::notifications::ChainStateNotification>>
         {
-            self.inner.chain_state_notification()
+            self.chain_notifications.clone().or_else(|| self.inner.chain_state_notification())
         }
 
         fn shared_tip_logs(&self) -> Option<Arc<SharedTipLogs>> {
@@ -2753,7 +2836,13 @@ mod tests {
 
             let from_block = event_filter.from_block().to::<u64>();
             if let Some(floor) = self.history_floor.filter(|floor| from_block < *floor) {
-                return Err(pruned_history_error(from_block, floor));
+                let pruned = self
+                    .history_floor_answers
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                    .is_ok();
+                if pruned {
+                    return Err(pruned_history_error(from_block, floor));
+                }
             }
 
             self.inner.get_logs(event_filter).await
@@ -3834,6 +3923,28 @@ mod tests {
         network: &str,
         reorg_safe_distance: u64,
     ) -> (FetchLogsResult, Instant) {
+        first_live_batch_where(
+            provider,
+            filter,
+            last_seen_block,
+            disable_logs_bloom_checks,
+            network,
+            reorg_safe_distance,
+            |_| true,
+        )
+        .await
+    }
+
+    /// Runs `live_indexing_stream` until the first batch `accept` takes, skipping the others.
+    async fn first_live_batch_where(
+        provider: &Arc<RecordingLiveProvider>,
+        filter: RindexerEventFilter,
+        last_seen_block: u64,
+        disable_logs_bloom_checks: bool,
+        network: &str,
+        reorg_safe_distance: u64,
+        accept: impl Fn(&FetchLogsResult) -> bool,
+    ) -> (FetchLogsResult, Instant) {
         let reorg_safe_distance = U64::from(reorg_safe_distance);
         let block_clock = BlockClock::new(None, None, provider.clone());
         let cancel_token = provider.cancel_token.clone();
@@ -3863,10 +3974,14 @@ mod tests {
             None,
         );
         let first_batch = async {
-            let batch = rx.recv().await.expect("the live loop sends a batch");
-            let batch = batch.expect("a batch rather than an error");
-            cancel_token.cancel();
-            (batch, Instant::now())
+            loop {
+                let batch = rx.recv().await.expect("the live loop sends a batch");
+                let batch = batch.expect("a batch rather than an error");
+                if accept(&batch) {
+                    cancel_token.cancel();
+                    break (batch, Instant::now());
+                }
+            }
         };
         let (_, batch) = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::join!(stream, first_batch)
@@ -4523,7 +4638,7 @@ mod tests {
                     })
                 })
                 .collect();
-            SequencedFetchBatch { sequence_id: sid, results, is_final }
+            SequencedFetchBatch { sequence_id: sid, results, is_final, complete: is_final }
         }
 
         fn drained_from_blocks(
@@ -4533,6 +4648,20 @@ mod tests {
                 .into_iter()
                 .map(|r| r.expect("test batch had no errors").from_block.to::<u64>())
                 .collect()
+        }
+
+        #[test]
+        fn reorder_holds_back_everything_after_an_incomplete_sub_range() {
+            let mut buf = ReorderBuffer::new();
+            assert!(buf.accept(batch(1, &[200], true)).is_empty());
+            let mut stopped = batch(0, &[100], true);
+            stopped.complete = false;
+
+            let out = drained_from_blocks(buf.accept(stopped));
+
+            assert_eq!(out, vec![100], "the stopped sub-range's own blocks still go out");
+            assert!(buf.halted());
+            assert!(buf.accept(batch(2, &[300], true)).is_empty());
         }
 
         #[test]
@@ -4720,8 +4849,13 @@ mod tests {
             // unblock the dispatcher.
             let (tx, _rx) = mpsc::channel::<SequencedFetchBatch>(1);
             // Fill the buffer so try_send fails.
-            tx.try_send(SequencedFetchBatch { sequence_id: 0, results: vec![], is_final: false })
-                .expect("first send fits");
+            tx.try_send(SequencedFetchBatch {
+                sequence_id: 0,
+                results: vec![],
+                is_final: false,
+                complete: false,
+            })
+            .expect("first send fits");
 
             let cancel = CancellationToken::new();
             let active = Arc::new(AtomicUsize::new(1));
@@ -4891,8 +5025,9 @@ mod tests {
             fetch_logs_stream(config, false, None, None).map(describe).collect().await
         }
 
-        /// Runs one parallel worker over blocks 100..=500 and returns its final batch.
-        async fn run_worker(provider: &Arc<RecordingLiveProvider>) -> Vec<String> {
+        /// Runs one parallel worker over blocks 100..=500. Returns its final batch, and whether
+        /// that batch says the whole sub-range was covered.
+        async fn run_worker(provider: &Arc<RecordingLiveProvider>) -> (Vec<String>, bool) {
             let config = history_config(provider.clone()).await;
             let (tx, mut rx) = mpsc::channel(4);
             parallel_worker(
@@ -4912,7 +5047,7 @@ mod tests {
             .await;
             let batch = rx.recv().await.expect("the worker reports its sub-range");
             assert!(batch.is_final);
-            batch.results.into_iter().map(describe).collect()
+            (batch.results.into_iter().map(describe).collect(), batch.complete)
         }
 
         fn describe(result: Result<FetchLogsResult, Box<dyn Error + Send>>) -> String {
@@ -4961,15 +5096,6 @@ mod tests {
                 published.is_empty(),
                 "nothing is published for unserved blocks: {published:?}"
             );
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn history_paces_retries_of_a_pruned_range() {
-            let provider = pruned_node(8);
-
-            run_history(&provider).await;
-
-            assert_eq!(provider.request_times().len(), 8);
             assert_paced(&provider);
         }
 
@@ -5071,7 +5197,9 @@ mod tests {
                 .lines()
                 .find(|line| line.contains("pruned history unavailable: requested 100"))
                 .unwrap_or_else(|| panic!("no log line carries the node's answer:\n{text}"));
-            for part in [event.as_str(), "100 - 110", "archive", "new index", "start_block"] {
+            for part in
+                [" ERROR ", event.as_str(), "100 - 110", "archive", "new index", "start_block"]
+            {
                 assert!(line.contains(part), "{part:?} missing from: {line}");
             }
             assert!(
@@ -5117,16 +5245,72 @@ mod tests {
             // More attempts than the worker's stuck-range limit.
             let provider = pruned_node(15);
 
-            let published = run_worker(&provider).await;
+            let (published, complete) = run_worker(&provider).await;
 
             assert_eq!(provider.ranges(), vec![(100, 500); 15], "every attempt asks for it all");
-            // Cancelled while waiting: no logs for unserved blocks, and an error, not a clean
-            // finish, so the reorder buffer cannot release later sub-ranges past them.
-            assert_eq!(
-                published,
-                vec!["error: fetch_logs: stopped while blocks 100-500 were unavailable (pruned history)"]
-            );
+            assert!(published.is_empty(), "nothing for unserved blocks: {published:?}");
+            // Cancelled while waiting: the reorder buffer must not release later sub-ranges.
+            assert!(!complete, "stopped with blocks 100 - 500 unserved");
             assert_paced(&provider);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_worker_stopped_during_rate_limit_backoff_asks_nothing_more() {
+            let provider = Arc::new(node(MockChainProvider::new(1)));
+            let controller = Arc::new(AdaptiveConcurrency::new(1, 1, 1));
+            for _ in 0..7 {
+                controller.record_rate_limit(); // 500ms doubling to the 30s cap
+            }
+            let cancel_token = provider.cancel_token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                cancel_token.cancel();
+            });
+            let (tx, mut rx) = mpsc::channel(4);
+            let config = history_config(provider.clone()).await;
+
+            // The stop lands at 1s, well inside the 30s backoff.
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                parallel_worker(
+                    config,
+                    WorkerState {
+                        sequence_id: 0,
+                        filter: make_address_filter(),
+                        max_block_range_limitation: None,
+                        original_max_limit: None,
+                    },
+                    tx,
+                    provider.cancel_token.clone(),
+                    controller,
+                    Arc::new(AtomicUsize::new(1)),
+                    Arc::new(Notify::new()),
+                ),
+            )
+            .await
+            .expect("the stop ends the worker without sitting out the backoff");
+
+            let batch = rx.recv().await.expect("the worker reports its sub-range");
+            assert!(provider.ranges().is_empty(), "asked after the stop: {:?}", provider.ranges());
+            assert!(!batch.complete);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_worker_stopped_after_partial_recovery_is_incomplete() {
+            // 4444, then an unrelated error shrinks the range, which is served. The stop lands
+            // before blocks 176 - 500 are fetched, with the pruned backoff already reset.
+            let mut provider = node(MockChainProvider::new(1)).with_logs_answers([
+                Some(pruned_history_error(100, FLOOR)),
+                Some(rpc_error(-32603, "internal error")),
+            ]);
+            provider.cancel_after_requests = 3;
+            let provider = Arc::new(provider);
+
+            let (published, complete) = run_worker(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 500), (100, 500), (100, 175)]);
+            assert_eq!(published, vec!["logs 100..=175 at blocks []"]);
+            assert!(!complete, "blocks 176 - 500 were never fetched");
         }
 
         #[tokio::test(start_paused = true)]
@@ -5143,10 +5327,11 @@ mod tests {
                     .with_logs_errors((0..12).map(|_| pruned_history_error(100, FLOOR))),
             );
 
-            let published = run_worker(&provider).await;
+            let (published, complete) = run_worker(&provider).await;
 
             assert_eq!(provider.ranges(), vec![(100, 500); 13]);
             assert_eq!(published, vec!["logs 100..=500 at blocks [100, 500]"]);
+            assert!(complete);
         }
 
         #[tokio::test(start_paused = true)]
@@ -5184,6 +5369,67 @@ mod tests {
             }
             assert_eq!(batch.from_block, U64::from(TIP - 3));
             assert_eq!(block_and_index(&batch.logs), vec![(Some(TIP), Some(0))]);
+            let head_polls = provider.head_polls.load(Ordering::SeqCst);
+            assert!(head_polls > 20, "the head is polled while the window waits: {head_polls}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_live_reorg_does_not_skip_a_pruned_window() {
+            let (notifications, _) = tokio::sync::broadcast::channel(4);
+            let provider = Arc::new(
+                node(
+                    MockChainProvider::new(1)
+                        .with_blocks(vec![busy_tip()])
+                        .with_logs(vec![tip_log(0)]),
+                )
+                .with_logs_errors((0..3).map(|_| rpc_error(4444, "pruned history unavailable")))
+                .with_chain_notifications(notifications.clone()),
+            );
+            provider.inner.set_head(TIP);
+            // The tip is reorged while blocks TIP-3 - TIP wait for their retry.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                notifications
+                    .send(crate::notifications::ChainStateNotification::Reverted {
+                        from_block: TIP,
+                        to_block: TIP,
+                    })
+                    .expect("the live loop listens for chain notifications");
+            });
+
+            let (batch, _) = first_live_batch_where(
+                &provider,
+                stream_filter(TIP - 3),
+                TIP - 4,
+                false,
+                "test",
+                0,
+                |batch| batch.reorg.is_none(),
+            )
+            .await;
+
+            let ranges = provider.ranges();
+            assert!(
+                ranges.iter().all(|(from, _)| *from == TIP - 3),
+                "blocks TIP-3 - TIP-1 were never served, yet skipped: {ranges:?}"
+            );
+            assert_eq!(batch.from_block, U64::from(TIP - 3));
+            assert_eq!(block_and_index(&batch.logs), vec![(Some(TIP), Some(0))]);
+        }
+
+        #[test]
+        fn a_reorg_rewinds_the_live_cursor_but_never_moves_it_forward() {
+            let rewind = |from: u64, last_seen: u64, fork: u64| {
+                let (filter, last_seen) =
+                    rewind_to_fork(stream_filter(from), U64::from(last_seen), fork);
+                (filter.from_block().to::<u64>(), last_seen.to::<u64>())
+            };
+            assert_eq!(rewind(TIP + 1, TIP, TIP - 2), (TIP - 2, TIP - 3), "fork behind the cursor");
+            assert_eq!(
+                rewind(TIP - 3, TIP - 4, TIP),
+                (TIP - 3, TIP - 4),
+                "fork past unserved blocks"
+            );
         }
 
         #[test]
@@ -5325,6 +5571,52 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn a_parallel_backfill_releases_later_blocks_once_the_range_is_served() {
+            // Blocks below 1100 are pruned for three answers; the second worker is served at
+            // once and waits in the reorder buffer.
+            let provider = Arc::new(
+                node(
+                    MockChainProvider::new(1)
+                        .with_logs(vec![make_log_at_block(500), make_log_at_block(1500)]),
+                )
+                .with_history_floor_for(1100, 3),
+            );
+            let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
+            let config = parallel_history_config(provider.clone()).await;
+
+            let published: Vec<String> =
+                fetch_logs_stream(config, false, None, None).map(describe).collect().await;
+
+            assert_eq!(
+                published,
+                vec![
+                    "logs 100..=500 at blocks [500]",
+                    "logs 501..=1099 at blocks []",
+                    "logs 1100..=1500 at blocks [1500]",
+                    "logs 1501..=2099 at blocks []",
+                ]
+            );
+            assert!(logs.text().contains("Finished parallel indexing historic events"));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_backfill_stopped_before_it_starts_is_not_finished() {
+            let provider = Arc::new(node(MockChainProvider::new(1)));
+            provider.cancel_token.cancel();
+            let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
+            let config = parallel_history_config(provider.clone()).await;
+
+            let published: Vec<String> =
+                fetch_logs_stream(config, false, None, None).map(describe).collect().await;
+
+            assert!(published.is_empty(), "{published:?}");
+            assert!(
+                !logs.text().contains("Finished parallel indexing historic events"),
+                "no sub-range was fetched, yet reported finished"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn a_parallel_backfill_stopped_on_a_pruned_range_publishes_nothing_past_it() {
             // Blocks below 1100 are pruned: the first worker waits, the second is served.
             let provider = Arc::new(
@@ -5343,10 +5635,9 @@ mod tests {
                 fetch_logs_stream(config, false, None, None).map(describe).collect().await;
 
             assert!(provider.ranges().contains(&(1100, 2099)), "{:?}", provider.ranges());
-            assert_eq!(
-                published,
-                vec!["error: fetch_logs: stopped while blocks 100-1099 were unavailable (pruned history)"],
-                "nothing past the unserved blocks reaches the consumer"
+            assert!(
+                published.is_empty(),
+                "nothing past the unserved blocks reaches the consumer: {published:?}"
             );
             assert!(
                 !logs.text().contains("Finished parallel indexing historic events"),
