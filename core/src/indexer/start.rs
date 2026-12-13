@@ -1,57 +1,58 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
-
-use alloy::primitives::U64;
-use futures::future::try_join_all;
-use futures::stream::FuturesUnordered;
-use futures::StreamExt;
-use tokio::sync::Mutex;
-use tokio::{
-    task::{JoinError, JoinHandle},
-    time::Instant,
-};
-use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
-
-use crate::abi::{ABIInput, ABIItem};
+#[cfg(feature = "clickhouse")]
 use crate::database::clickhouse::client::{ClickhouseClient, ClickhouseConnectionError};
-use crate::database::generate::generate_indexer_contract_schema_name;
-use crate::database::postgres::generate::generate_internal_event_table_name;
-use crate::event::config::{ContractEventProcessingConfig, FactoryEventProcessingConfig};
-use crate::helpers::{camel_to_snake, format_duration};
-use crate::indexer::native_transfer::native_transfer_block_processor;
-use crate::indexer::reorg::{
-    reorg_safe_distance_for_chain, BlockChainWindow, DerivedColumnJournal, DerivedColumnRollback,
-    DerivedTableInfo, DerivedTableRollbackOp, DerivedTableRollbackPlan, EventTableInfo,
-    ReorgBlockHashPersistence, ReorgContext, ReorgCoordinator,
-};
-use crate::indexer::Indexer;
-use crate::manifest::network::ReorgHandlingConfig;
 use crate::{
-    database::postgres::client::PostgresConnectionError,
+    abi::{ABIInput, ABIItem},
+    database::{
+        generate::generate_indexer_contract_schema_name,
+        postgres::generate::generate_internal_event_table_name,
+    },
     event::{
         callback_registry::{EventCallbackRegistry, TraceCallbackRegistry},
-        config::{EventProcessingConfig, TraceProcessingConfig},
+        config::{
+            ContractEventProcessingConfig, EventProcessingConfig, FactoryEventProcessingConfig,
+            TraceProcessingConfig,
+        },
     },
+    helpers::{camel_to_snake, format_duration},
     indexer::{
         dependency::ContractEventsDependenciesConfig,
         last_synced::{get_last_synced_block_number, SyncConfig},
         native_transfer::{
-            native_transfer_block_fetch, NATIVE_TRANSFER_ABI, NATIVE_TRANSFER_CONTRACT_NAME,
+            native_transfer_block_fetch, native_transfer_block_processor, NATIVE_TRANSFER_ABI,
+            NATIVE_TRANSFER_CONTRACT_NAME,
         },
         process::{
             process_contracts_events_with_dependencies, process_non_blocking_event,
             ProcessContractsEventsWithDependenciesError, ProcessEventError,
         },
         progress::IndexingEventsProgressState,
-        ContractEventDependencies,
+        reorg::{
+            reorg_safe_distance_for_chain, BlockChainWindow, DerivedColumnJournal,
+            DerivedColumnRollback, DerivedTableInfo, DerivedTableRollbackOp,
+            DerivedTableRollbackPlan, EventTableInfo, ReorgBlockHashPersistence, ReorgContext,
+            ReorgCoordinator,
+        },
+        ContractEventDependencies, Indexer,
     },
     manifest::{
         contract::{ColumnType, ReorgSafeDistance},
         core::Manifest,
+        network::ReorgHandlingConfig,
     },
     provider::{ChainProvider, ProviderError},
-    PostgresClient,
 };
+#[cfg(feature = "postgres")]
+use crate::{database::postgres::client::PostgresConnectionError, PostgresClient};
+use alloy::primitives::U64;
+use futures::{future::try_join_all, stream::FuturesUnordered, StreamExt};
+use std::{collections::HashMap, path::Path, sync::Arc};
+use tokio::{
+    sync::Mutex,
+    task::{JoinError, JoinHandle},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
 
 #[derive(thiserror::Error, Debug)]
 pub enum CombinedLogEventProcessingError {
@@ -72,9 +73,11 @@ pub enum StartIndexingError {
     CouldNotRunAllIndexHandlers(#[from] ProcessEventError),
 
     #[error("{0}")]
+    #[cfg(feature = "postgres")]
     PostgresConnectionError(#[from] PostgresConnectionError),
 
     #[error("{0}")]
+    #[cfg(feature = "clickhouse")]
     ClickhouseConnectionError(#[from] ClickhouseConnectionError),
 
     #[error("Could not get block number from provider: {0}")]
@@ -108,6 +111,39 @@ pub struct ProcessedNetworkContract {
     pub processed_up_to: U64,
 }
 
+/// Where to resume given a stored cursor.
+///
+/// A configured `start_block` always resumes at `last_synced + 1` (that is
+/// the backfill contract). `backfill_downtime` is set for events that drive
+/// custom tables: the aggregate is wrong if transfers mined while the
+/// process was down are skipped, so any stored cursor resumes at
+/// `last_synced + 1` even when the head has moved past it.
+///
+/// Live-from-head indexing without that flag leaves `start_block` unset and
+/// does not backfill a gap. A cursor that has already reached the head must
+/// still resume AFTER that block. Starting at the head re-indexes it, and
+/// raw-event inserts are not idempotent, so table arithmetic would apply
+/// twice.
+///
+/// `last_synced_block` is `None` for a missing row and for the seeded `0`
+/// (`get_last_synced_block_number` treats zero as "never indexed"). A tables
+/// contract therefore still starts at the head on its first boot, and
+/// rewinding the cursor to 0 does not rebuild history.
+fn indexing_resume_block(
+    manifest_start_block: Option<U64>,
+    last_synced_block: Option<U64>,
+    latest_block: U64,
+    backfill_downtime: bool,
+) -> Option<U64> {
+    let last_synced = last_synced_block?;
+    if manifest_start_block.is_some() || backfill_downtime || last_synced >= latest_block {
+        Some(last_synced + U64::from(1))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn get_start_end_block(
     provider: &dyn ChainProvider,
     manifest_start_block: Option<U64>,
@@ -116,11 +152,19 @@ async fn get_start_end_block(
     event_name: &str,
     network: &str,
     reorg_safe_distance: Option<ReorgSafeDistance>,
+    backfill_downtime: bool,
 ) -> Result<(U64, U64, U64), StartIndexingError> {
-    let latest_block = provider.get_block_number().await?;
+    // Share the live poller's head snapshot: a fresh block-number read can get
+    // ahead of a cached header when block_poll_frequency is long.
+    let latest_block = provider.get_latest_block().await?.ok_or_else(|| {
+        ProviderError::CustomError(format!("Latest block not found for network {network}"))
+    })?;
+    let latest_block = U64::from(latest_block.header.number);
 
+    // One past the head is where live indexing resumes after historic when no
+    // block has landed since: an empty range, not a start in the future.
     if let Some(start_block) = manifest_start_block {
-        if start_block > latest_block {
+        if start_block > latest_block.saturating_add(U64::from(1)) {
             error!(
                 "{} - start_block supplied in yaml - {} {} is higher then latest block number - {}",
                 event_name, network, start_block, latest_block
@@ -147,22 +191,19 @@ async fn get_start_end_block(
         }
     }
 
-    let last_known_start_block = if manifest_start_block.is_some() {
-        let last_synced_block = get_last_synced_block_number(config).await;
-
-        if let Some(value) = last_synced_block {
-            let start_from = value + U64::from(1);
-            info!(
-                "{} Found last synced block number - {:?} rindexer will start up from {:?}",
-                event_name, value, start_from
-            );
-            Some(start_from)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let last_synced_block = get_last_synced_block_number(config).await;
+    let last_known_start_block = indexing_resume_block(
+        manifest_start_block,
+        last_synced_block,
+        latest_block,
+        backfill_downtime,
+    );
+    if let Some(start_from) = last_known_start_block {
+        info!(
+            "{} Found last synced block number - {:?} rindexer will start up from {:?}",
+            event_name, last_synced_block, start_from
+        );
+    }
 
     let start_block =
         last_known_start_block.unwrap_or(manifest_start_block.unwrap_or(latest_block));
@@ -190,8 +231,8 @@ async fn get_start_end_block(
 async fn start_indexing_traces(
     manifest: &Manifest,
     project_path: &Path,
-    postgres: Option<Arc<PostgresClient>>,
-    clickhouse: Option<Arc<ClickhouseClient>>,
+    #[cfg(feature = "postgres")] postgres: Option<Arc<PostgresClient>>,
+    #[cfg(feature = "clickhouse")] clickhouse: Option<Arc<ClickhouseClient>>,
     indexer: &Indexer,
     trace_registry: Arc<TraceCallbackRegistry>,
     cancel_token: CancellationToken,
@@ -246,7 +287,9 @@ async fn start_indexing_traces(
 
         let sync_config = SyncConfig {
             project_path,
+            #[cfg(feature = "postgres")]
             postgres: &postgres,
+            #[cfg(feature = "clickhouse")]
             clickhouse: &clickhouse,
             csv_details: &manifest.storage.csv,
             contract_csv_enabled: manifest.contract_csv_enabled(&first_event.contract_name),
@@ -266,6 +309,7 @@ async fn start_indexing_traces(
             &format!("TraceEvents[{}]", network_name),
             &network_name,
             first_event.trace_information.reorg_safe_distance,
+            false,
         )
         .await?;
 
@@ -286,6 +330,7 @@ async fn start_indexing_traces(
             event_name: "TraceEvents".to_string(),
             network: network_name.clone(),
             progress: progress.clone(),
+            #[cfg(feature = "postgres")]
             postgres: postgres.clone(),
             csv_details: None,
             registry: network_registry,
@@ -304,9 +349,11 @@ async fn start_indexing_traces(
             indexing_distance_from_head,
             network_name.clone(),
             cancel_token.clone(),
+            #[cfg(feature = "postgres")]
             postgres.clone(),
             first_event.indexer_name.clone(),
             reorg_coordinator,
+            #[cfg(feature = "clickhouse")]
             clickhouse.clone(),
             trace_registry.clone(),
         ));
@@ -483,6 +530,49 @@ fn collect_jsonb_tuple_element_types(
     }
 }
 
+/// Resolve the manifest contract behind a registry event's contract name.
+///
+/// Chain-wide `filter:` contracts are renamed with a `Filter` suffix when the event
+/// registry is built (`identify_and_modify_filter`), and a filter contract that declares
+/// `tables:` is renamed once more before that by `resolve_table_column_types`, so the
+/// registry may know a contract as `FPMMFilter` or `FPMMFilterFilter` while the manifest
+/// copies returned by `all_contracts()` carry the name with fewer suffixes. Match the exact
+/// name first; otherwise compare filter contracts with every trailing `Filter` removed on
+/// both sides, and refuse an ambiguous match rather than guess.
+fn find_manifest_contract(
+    manifest: &Manifest,
+    contract_name: &str,
+) -> anyhow::Result<Option<crate::manifest::contract::Contract>> {
+    let contracts = manifest.all_contracts();
+    if let Some(contract) = contracts.iter().find(|contract| contract.name == contract_name) {
+        return Ok(Some(contract.clone()));
+    }
+    let wanted = strip_filter_suffixes(contract_name);
+    let candidates: Vec<&crate::manifest::contract::Contract> = contracts
+        .iter()
+        .filter(|contract| contract.is_filter() && strip_filter_suffixes(&contract.name) == wanted)
+        .collect();
+    anyhow::ensure!(
+        candidates.len() <= 1,
+        "ambiguous filter contract for '{}': {:?}",
+        contract_name,
+        candidates.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+    );
+    Ok(candidates.first().map(|contract| (*contract).clone()))
+}
+
+/// `FPMMFilterFilter` -> `FPMM`; names without the suffix are returned unchanged.
+pub(crate) fn strip_filter_suffixes(name: &str) -> &str {
+    let mut stripped = name;
+    while let Some(base) = stripped.strip_suffix("Filter") {
+        if base.is_empty() {
+            break;
+        }
+        stripped = base;
+    }
+    stripped
+}
+
 fn event_source_column_types(
     manifest: &Manifest,
     project_path: &Path,
@@ -492,10 +582,7 @@ fn event_source_column_types(
     let abi_items: Vec<ABIItem> = if contract_name == NATIVE_TRANSFER_CONTRACT_NAME {
         serde_json::from_str(NATIVE_TRANSFER_ABI)?
     } else {
-        let contract = manifest
-            .all_contracts()
-            .into_iter()
-            .find(|contract| contract.name == contract_name)
+        let contract = find_manifest_contract(manifest, contract_name)?
             .ok_or_else(|| anyhow::anyhow!("contract '{}' not found in manifest", contract_name))?;
         ABIItem::read_abi_items(project_path, &contract)?
     };
@@ -681,8 +768,8 @@ fn build_derived_tables_for_event(
 async fn start_indexing_contract_events(
     manifest: &Manifest,
     project_path: &Path,
-    postgres: Option<Arc<PostgresClient>>,
-    clickhouse: Option<Arc<ClickhouseClient>>,
+    #[cfg(feature = "postgres")] postgres: Option<Arc<PostgresClient>>,
+    #[cfg(feature = "clickhouse")] clickhouse: Option<Arc<ClickhouseClient>>,
     indexer: &Indexer,
     registry: Arc<EventCallbackRegistry>,
     trace_registry: Arc<TraceCallbackRegistry>,
@@ -722,7 +809,9 @@ async fn start_indexing_contract_events(
             let event = event.clone();
             let network_contract = network_contract.clone();
             let project_path = project_path.to_path_buf();
+            #[cfg(feature = "postgres")]
             let postgres = postgres.clone();
+            #[cfg(feature = "clickhouse")]
             let clickhouse = clickhouse.clone();
             let manifest_csv_details = manifest.storage.csv.clone();
             let registry = Arc::clone(&registry);
@@ -732,7 +821,9 @@ async fn start_indexing_contract_events(
             block_tasks.push(async move {
                 let config = SyncConfig {
                     project_path: &project_path,
+                    #[cfg(feature = "postgres")]
                     postgres: &postgres,
+                    #[cfg(feature = "clickhouse")]
                     clickhouse: &clickhouse,
                     csv_details: &manifest_csv_details,
                     contract_csv_enabled: manifest.contract_csv_enabled(&event.contract.name),
@@ -751,6 +842,11 @@ async fn start_indexing_contract_events(
                     &event.info_log_name(),
                     &network_contract.network,
                     event.contract.reorg_safe_distance,
+                    // Custom-table arithmetic is not idempotent. Once a cursor
+                    // exists, resume at cursor+1 so transfers mined during
+                    // downtime are applied. Events with no tables keep the
+                    // live-from-head gap skip.
+                    !event.tables.is_empty(),
                 )
                 .await;
 
@@ -761,8 +857,6 @@ async fn start_indexing_contract_events(
                         stream_details,
                         blocks,
                         project_path,
-                        postgres,
-                        clickhouse,
                         manifest_csv_details,
                         registry,
                         progress,
@@ -887,8 +981,12 @@ async fn start_indexing_contract_events(
     }
 
     // Shared persistence per invocation (shared across all coordinators)
-    let reorg_persistence =
-        Arc::new(ReorgBlockHashPersistence::new(postgres.clone(), clickhouse.clone()));
+    let reorg_persistence = Arc::new(ReorgBlockHashPersistence::new(
+        #[cfg(feature = "postgres")]
+        postgres.clone(),
+        #[cfg(feature = "clickhouse")]
+        clickhouse.clone(),
+    ));
 
     // Build one ReorgCoordinator per network (shared across all events on that network).
     // The first non-blocking event on each network takes ownership; subsequent events get None.
@@ -968,7 +1066,9 @@ async fn start_indexing_contract_events(
                         startup_task.detection_point.saturating_sub(startup_task.fork_point) + 1,
                     );
                     let reorg_ctx = ReorgContext {
+                        #[cfg(feature = "postgres")]
                         postgres: postgres.as_deref(),
+                        #[cfg(feature = "clickhouse")]
                         clickhouse: clickhouse.as_ref(),
                         registry: Some(&registry),
                         trace_registry: Some(&trace_registry),
@@ -1007,8 +1107,6 @@ async fn start_indexing_contract_events(
             stream_details,
             (start_block, end_block, indexing_distance_from_head),
             project_path,
-            postgres,
-            clickhouse,
             manifest_csv_details,
             registry,
             progress,
@@ -1016,6 +1114,10 @@ async fn start_indexing_contract_events(
             dependencies,
         ) = res?;
 
+        #[cfg(feature = "postgres")]
+        let postgres = postgres.clone();
+        #[cfg(feature = "clickhouse")]
+        let clickhouse = clickhouse.clone();
         processed_network_contracts.push(ProcessedNetworkContract {
             id: network_contract.id.clone(),
             processed_up_to: end_block,
@@ -1064,7 +1166,9 @@ async fn start_indexing_contract_events(
                     end_block,
                     registry: Arc::clone(&registry),
                     progress: Arc::clone(&progress),
+                    #[cfg(feature = "clickhouse")]
                     clickhouse: clickhouse.clone(),
+                    #[cfg(feature = "postgres")]
                     postgres: postgres.clone(),
                     config: manifest.config.clone(),
                     csv_details: manifest_csv_details.clone(),
@@ -1104,7 +1208,9 @@ async fn start_indexing_contract_events(
                 end_block,
                 registry: Arc::clone(&registry),
                 progress: Arc::clone(&progress),
+                #[cfg(feature = "postgres")]
                 postgres: postgres.clone(),
+                #[cfg(feature = "clickhouse")]
                 clickhouse: clickhouse.clone(),
                 csv_details: manifest_csv_details.clone(),
                 config: manifest.config.clone(),
@@ -1279,7 +1385,9 @@ async fn start_indexing_contract_events(
                                 startup_task.detection_point.saturating_sub(startup_task.fork_point) + 1,
                             );
                             let reorg_ctx = ReorgContext {
+                                #[cfg(feature = "postgres")]
                                 postgres: postgres.as_deref(),
+                                #[cfg(feature = "clickhouse")]
                                 clickhouse: clickhouse.as_ref(),
                                 registry: Some(&registry),
                                 trace_registry: Some(&trace_registry),
@@ -1403,7 +1511,9 @@ async fn start_indexing(
     cancel_token: CancellationToken,
     progress: Arc<IndexingEventsProgressState>,
 ) -> Result<Vec<ProcessedNetworkContract>, StartIndexingError> {
+    #[cfg(feature = "postgres")]
     let database = initialize_database(manifest).await?;
+    #[cfg(feature = "clickhouse")]
     let clickhouse = initialize_clickhouse(manifest).await?;
 
     // any events which are non-blocking and can be fired in parallel
@@ -1418,7 +1528,9 @@ async fn start_indexing(
     let contract_events_indexer = start_indexing_contract_events(
         manifest,
         project_path,
+        #[cfg(feature = "postgres")]
         database.clone(),
+        #[cfg(feature = "clickhouse")]
         clickhouse.clone(),
         &indexer,
         registry.clone(),
@@ -1454,7 +1566,9 @@ async fn start_indexing(
     let trace_indexer_handles = start_indexing_traces(
         manifest,
         project_path,
+        #[cfg(feature = "postgres")]
         database.clone(),
+        #[cfg(feature = "clickhouse")]
         clickhouse.clone(),
         &indexer,
         trace_registry.clone(),
@@ -1514,6 +1628,7 @@ async fn start_indexing(
     Ok(processed_network_contracts)
 }
 
+#[cfg(feature = "postgres")]
 pub async fn initialize_database(
     manifest: &Manifest,
 ) -> Result<Option<Arc<PostgresClient>>, StartIndexingError> {
@@ -1530,6 +1645,7 @@ pub async fn initialize_database(
     }
 }
 
+#[cfg(feature = "clickhouse")]
 pub async fn initialize_clickhouse(
     manifest: &Manifest,
 ) -> Result<Option<Arc<ClickhouseClient>>, StartIndexingError> {
@@ -1572,12 +1688,134 @@ mod tests {
     use crate::indexer::last_synced::SyncConfig;
     use crate::manifest::contract::ReorgSafeDistance;
     use crate::provider::mock::MockChainProvider;
+    use alloy::network::{AnyHeader, AnyRpcBlock, AnyRpcHeader};
+    use alloy::primitives::B256;
+    use alloy::rpc::types::{Block, BlockTransactions};
     use std::path::Path;
+
+    const FILTER_TABLES_MANIFEST: &str = r#"
+name: filter_tables
+project_type: no-code
+networks:
+  - name: polygon
+    chain_id: 137
+    rpc: https://polygon.rpc.example.com
+    reorg_handling:
+      enabled: true
+storage:
+  postgres:
+    enabled: true
+contracts:
+  - name: FPMM
+    details:
+      - network: polygon
+        start_block: "4023693"
+        end_block: "87106452"
+        filter:
+          - event_name: FPMMBuy
+    abi: ./abis/fpmm_v1.json
+    include_events:
+      - FPMMBuy
+  - name: Plain
+    details:
+      - network: polygon
+        address: "0x4d97dcd97ec945f40cf65f87097ace5ea0476045"
+        start_block: "4023686"
+    abi: ./abis/conditional_tokens_v1.json
+"#;
+
+    fn filter_tables_manifest() -> Manifest {
+        serde_yaml::from_str(FILTER_TABLES_MANIFEST).expect("test manifest parses")
+    }
+
+    #[test]
+    fn find_manifest_contract_matches_exact_names() {
+        let manifest = filter_tables_manifest();
+        assert_eq!(
+            find_manifest_contract(&manifest, "Plain").unwrap().map(|c| c.name),
+            Some("Plain".to_string())
+        );
+        assert_eq!(
+            find_manifest_contract(&manifest, "FPMM").unwrap().map(|c| c.name),
+            Some("FPMM".to_string())
+        );
+        assert!(find_manifest_contract(&manifest, "Missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn find_manifest_contract_matches_filter_registry_name() {
+        // A filter contract without tables is renamed once when the event registry is
+        // built: the registry knows it as `FPMMFilter` while the manifest still says `FPMM`.
+        let manifest = filter_tables_manifest();
+        let found = find_manifest_contract(&manifest, "FPMMFilter")
+            .unwrap()
+            .expect("filter contract resolves");
+        assert_eq!(found.name, "FPMM");
+        assert!(
+            find_manifest_contract(&manifest, "PlainFilter").unwrap().is_none(),
+            "plain contracts never match a filter-derived name"
+        );
+    }
+
+    #[test]
+    fn find_manifest_contract_matches_twice_renamed_name_against_unrenamed_manifest() {
+        // The manifest handed to the reorg setup may still carry the original name while
+        // the registry already carries two suffixes.
+        let manifest = filter_tables_manifest();
+        let found =
+            find_manifest_contract(&manifest, "FPMMFilterFilter").unwrap().expect("resolves");
+        assert_eq!(found.name, "FPMM");
+        assert!(find_manifest_contract(&manifest, "PlainFilterFilter").unwrap().is_none());
+    }
+
+    #[test]
+    fn find_manifest_contract_refuses_ambiguous_filter_names() {
+        // `Foo` and `FooFilter` as two filter contracts both strip to `Foo`; guessing could
+        // pick the wrong ABI, so the resolver must error instead.
+        let mut manifest = filter_tables_manifest();
+        let mut twin = manifest.contracts[0].clone();
+        twin.name = "FPMMFilter".to_string();
+        manifest.contracts.push(twin);
+        let err = find_manifest_contract(&manifest, "FPMMFilterFilter").unwrap_err();
+        assert!(err.to_string().contains("ambiguous filter contract"), "{err}");
+        // exact matches still win over the fallback
+        assert_eq!(
+            find_manifest_contract(&manifest, "FPMMFilter").unwrap().map(|c| c.name),
+            Some("FPMMFilter".to_string())
+        );
+    }
+
+    #[test]
+    fn strip_filter_suffixes_removes_every_trailing_suffix() {
+        assert_eq!(strip_filter_suffixes("FPMMFilterFilter"), "FPMM");
+        assert_eq!(strip_filter_suffixes("FPMMFilter"), "FPMM");
+        assert_eq!(strip_filter_suffixes("FPMM"), "FPMM");
+        assert_eq!(strip_filter_suffixes("Filter"), "Filter");
+        assert_eq!(strip_filter_suffixes("FilterFilter"), "Filter");
+    }
+
+    #[test]
+    fn find_manifest_contract_matches_twice_renamed_filter_with_tables() {
+        // A filter contract WITH tables is renamed by resolve_table_column_types before the
+        // registry renames it again: manifest `FPMMFilter`, registry `FPMMFilterFilter`
+        // (the production schema polymarket_indexer_fpmm_filter_filter is that name).
+        let mut manifest = filter_tables_manifest();
+        assert!(manifest.contracts[0].identify_and_modify_filter());
+        assert_eq!(manifest.contracts[0].name, "FPMMFilter");
+        let found = find_manifest_contract(&manifest, "FPMMFilterFilter")
+            .unwrap()
+            .expect("twice-renamed filter contract resolves");
+        assert_eq!(found.name, "FPMMFilter");
+        // the fallback only applies to filter contracts
+        assert!(find_manifest_contract(&manifest, "PlainFilterFilter").unwrap().is_none());
+    }
 
     fn empty_sync_config() -> SyncConfig<'static> {
         SyncConfig {
             project_path: Path::new("/tmp/test"),
+            #[cfg(feature = "postgres")]
             postgres: &None,
+            #[cfg(feature = "clickhouse")]
             clickhouse: &None,
             csv_details: &None,
             stream_details: &None,
@@ -1648,9 +1886,62 @@ mod tests {
         assert!(end < U64::from(10000));
     }
 
+    fn provider_at_block(number: u64) -> MockChainProvider {
+        let block = AnyRpcBlock::new(
+            Block::new(
+                AnyRpcHeader::from_sealed(
+                    AnyHeader { number, ..Default::default() }.seal(B256::ZERO),
+                ),
+                BlockTransactions::Full(vec![]),
+            )
+            .into(),
+        );
+        MockChainProvider::new(1).with_block_number(number).with_blocks(vec![block])
+    }
+
+    #[tokio::test]
+    async fn historical_target_uses_live_head_snapshot() {
+        // A long block_poll_frequency can leave the cached header behind a fresh
+        // eth_blockNumber response. Startup must use the same snapshot as live polling.
+        let provider = provider_at_block(28_488_976).with_block_number(28_488_978);
+        let (_, end, _) = get_start_end_block(
+            &provider,
+            Some(U64::from(28_488_000)),
+            None,
+            empty_sync_config(),
+            "Test",
+            "ethereum",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let live_head = provider.get_latest_block().await.unwrap().unwrap();
+        assert_eq!(end, U64::from(live_head.header.number));
+        assert_eq!(end, U64::from(28_488_976));
+    }
+
+    #[tokio::test]
+    async fn missing_latest_block_returns_error() {
+        let result = get_start_end_block(
+            &MockChainProvider::new(1).with_block_number(100),
+            None,
+            None,
+            empty_sync_config(),
+            "Test",
+            "ethereum",
+            None,
+            false,
+        )
+        .await;
+
+        assert!(matches!(result, Err(StartIndexingError::GetBlockNumberError(_))));
+    }
+
     #[tokio::test]
     async fn start_block_higher_than_latest_errors() {
-        let mock = MockChainProvider::new(1).with_block_number(100);
+        let mock = provider_at_block(100);
         let result = get_start_end_block(
             &mock,
             Some(U64::from(200)), // start > latest
@@ -1659,6 +1950,7 @@ mod tests {
             "Test",
             "ethereum",
             None,
+            false,
         )
         .await;
 
@@ -1668,9 +1960,35 @@ mod tests {
         ));
     }
 
+    /// Live indexing restarts at the block after historic's last one. When no
+    /// block has landed since, that start is one past the head: nothing to backfill.
+    #[tokio::test]
+    async fn start_block_one_past_latest_resumes_after_the_head() {
+        let mock = provider_at_block(100);
+        let start_end = |start: u64| {
+            get_start_end_block(
+                &mock,
+                Some(U64::from(start)),
+                None,
+                empty_sync_config(),
+                "Test",
+                "ethereum",
+                None,
+                false,
+            )
+        };
+
+        let (start, end, _) = start_end(101).await.unwrap();
+        assert_eq!((start, end), (U64::from(101), U64::from(100)));
+        assert!(matches!(
+            start_end(102).await,
+            Err(StartIndexingError::StartBlockIsHigherThanLatestBlockError(..))
+        ));
+    }
+
     #[tokio::test]
     async fn end_block_higher_than_latest_errors() {
-        let mock = MockChainProvider::new(1).with_block_number(100);
+        let mock = provider_at_block(100);
         let result = get_start_end_block(
             &mock,
             Some(U64::from(50)),
@@ -1679,6 +1997,7 @@ mod tests {
             "Test",
             "ethereum",
             None,
+            false,
         )
         .await;
 
@@ -1690,7 +2009,7 @@ mod tests {
 
     #[tokio::test]
     async fn normal_range_returns_start_and_end() {
-        let mock = MockChainProvider::new(1).with_block_number(1000);
+        let mock = provider_at_block(1000);
         let (start, end, distance) = get_start_end_block(
             &mock,
             Some(U64::from(100)),
@@ -1699,6 +2018,7 @@ mod tests {
             "Test",
             "ethereum",
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1710,7 +2030,7 @@ mod tests {
 
     #[tokio::test]
     async fn end_block_clamped_to_latest() {
-        let mock = MockChainProvider::new(1).with_block_number(1000);
+        let mock = provider_at_block(1000);
         let (_, end, _) = get_start_end_block(
             &mock,
             Some(U64::from(100)),
@@ -1719,6 +2039,7 @@ mod tests {
             "Test",
             "ethereum",
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1728,7 +2049,7 @@ mod tests {
 
     #[tokio::test]
     async fn reorg_safe_distance_applied() {
-        let mock = MockChainProvider::new(1).with_block_number(1000);
+        let mock = provider_at_block(1000);
         let (start, end, distance) = get_start_end_block(
             &mock,
             Some(U64::from(100)),
@@ -1737,6 +2058,7 @@ mod tests {
             "Test",
             "ethereum",
             Some(ReorgSafeDistance::Custom(50)),
+            false,
         )
         .await
         .unwrap();
@@ -1748,7 +2070,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_start_block_defaults_to_latest() {
-        let mock = MockChainProvider::new(1).with_block_number(500);
+        let mock = provider_at_block(500);
         let (start, end, _) = get_start_end_block(
             &mock,
             None, // no manifest start → defaults to latest
@@ -1757,6 +2079,7 @@ mod tests {
             "Test",
             "ethereum",
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1765,9 +2088,62 @@ mod tests {
         assert_eq!(end, U64::from(500));
     }
 
+    #[test]
+    fn live_from_head_does_not_reindex_a_caught_up_cursor() {
+        // Caught up at the head: resume AFTER it. Starting at the head
+        // would store the block's events a second time.
+        assert_eq!(
+            indexing_resume_block(None, Some(U64::from(5)), U64::from(5), false),
+            Some(U64::from(6))
+        );
+        // Cursor ahead of the tip (the chain has not produced the next
+        // block yet, or the tip read lagged). Still do not step backwards.
+        assert_eq!(
+            indexing_resume_block(None, Some(U64::from(8)), U64::from(5), false),
+            Some(U64::from(9))
+        );
+    }
+
+    #[test]
+    fn live_from_head_skips_blocks_missed_while_down() {
+        // No start_block, no tables, and the cursor is behind the tip: keep
+        // starting at the head. Downtime must not turn into a backfill.
+        assert_eq!(indexing_resume_block(None, Some(U64::from(5)), U64::from(100), false), None);
+        assert_eq!(indexing_resume_block(None, None, U64::from(100), false), None);
+    }
+
+    #[test]
+    fn tables_backfill_from_the_cursor_when_the_head_moved() {
+        // A custom-table event must apply transfers mined while the process
+        // was down. The head moving past the cursor is the normal case on a
+        // live chain.
+        assert_eq!(
+            indexing_resume_block(None, Some(U64::from(5)), U64::from(100), true),
+            Some(U64::from(6))
+        );
+        // Caught up still resumes after the cursor, not on top of it.
+        assert_eq!(
+            indexing_resume_block(None, Some(U64::from(5)), U64::from(5), true),
+            Some(U64::from(6))
+        );
+        // No cursor (including the seeded 0, which the reader turns into
+        // None): first boot still starts at the head. Rewinding to 0 does
+        // not rebuild history.
+        assert_eq!(indexing_resume_block(None, None, U64::from(100), true), None);
+    }
+
+    #[test]
+    fn configured_start_block_always_resumes_from_the_cursor() {
+        assert_eq!(
+            indexing_resume_block(Some(U64::from(1)), Some(U64::from(5)), U64::from(100), false),
+            Some(U64::from(6))
+        );
+        assert_eq!(indexing_resume_block(Some(U64::from(1)), None, U64::from(100), false), None);
+    }
+
     #[tokio::test]
     async fn start_block_equals_end_block_single_block_range() {
-        let mock = MockChainProvider::new(1).with_block_number(1000);
+        let mock = provider_at_block(1000);
         let (start, end, distance) = get_start_end_block(
             &mock,
             Some(U64::from(500)),
@@ -1776,6 +2152,7 @@ mod tests {
             "Test",
             "ethereum",
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1787,7 +2164,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_block_zero_genesis() {
-        let mock = MockChainProvider::new(1).with_block_number(1000);
+        let mock = provider_at_block(1000);
         let (start, end, _) = get_start_end_block(
             &mock,
             Some(U64::ZERO),
@@ -1796,6 +2173,7 @@ mod tests {
             "Test",
             "ethereum",
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1807,7 +2185,7 @@ mod tests {
     #[tokio::test]
     async fn very_large_block_numbers() {
         let large = 18_000_000u64;
-        let mock = MockChainProvider::new(1).with_block_number(large);
+        let mock = provider_at_block(large);
         let (start, end, distance) = get_start_end_block(
             &mock,
             Some(U64::from(17_000_000u64)),
@@ -1816,6 +2194,7 @@ mod tests {
             "Test",
             "ethereum",
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1829,7 +2208,7 @@ mod tests {
     async fn reorg_safe_distance_larger_than_range_clamps_to_zero() {
         // latest=100, distance=200 → safe_block = saturating_sub → 0
         // end (100) > safe_block (0) so end is clamped to 0
-        let mock = MockChainProvider::new(1).with_block_number(100);
+        let mock = provider_at_block(100);
         let (start, end, distance) = get_start_end_block(
             &mock,
             Some(U64::from(10)),
@@ -1838,6 +2217,7 @@ mod tests {
             "Test",
             "ethereum",
             Some(ReorgSafeDistance::Custom(200)),
+            false,
         )
         .await
         .unwrap();

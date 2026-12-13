@@ -5,11 +5,12 @@
 
 use alloy::{primitives::U64, transports::http::reqwest::header::HeaderMap};
 use rindexer::{
-    lazy_static,
+    SharedTipLogsSettings, lazy_static,
     manifest::network::{AddressFiltering, BlockPollFrequency},
     notifications::ChainStateNotification,
     provider::{
-        ChainProvider, JsonRpcCachedProvider, RetryClientError, RindexerProvider, create_client,
+        ChainProvider, JsonRpcCachedProvider, RetryClientError, RindexerProvider,
+        create_client_with_shared_tip_logs,
     },
     public_read_env_value,
 };
@@ -19,21 +20,24 @@ use tokio::sync::broadcast::Sender;
 
 #[allow(dead_code)]
 async fn create_shadow_client(
-    rpc_url: &str,
+    network: &str,
+    rpc_urls: &[String],
     chain_id: u64,
     compute_units_per_second: Option<u64>,
     block_poll_frequency: Option<BlockPollFrequency>,
     max_block_range: Option<U64>,
     address_filtering: Option<AddressFiltering>,
     chain_state_notification: Option<Sender<ChainStateNotification>>,
+    shared_tip_logs: Option<SharedTipLogsSettings>,
 ) -> Result<Arc<JsonRpcCachedProvider>, RetryClientError> {
     let mut header = HeaderMap::new();
     header.insert(
         "X-SHADOW-API-KEY",
         public_read_env_value("RINDEXER_PHANTOM_API_KEY").unwrap().parse().unwrap(),
     );
-    create_client(
-        rpc_url,
+    create_client_with_shared_tip_logs(
+        network,
+        rpc_urls,
         chain_id,
         compute_units_per_second,
         max_block_range,
@@ -41,6 +45,7 @@ async fn create_shadow_client(
         header,
         address_filtering,
         chain_state_notification,
+        shared_tip_logs,
     )
     .await
 }
@@ -52,9 +57,10 @@ pub async fn get_ethereum_provider_cache() -> Arc<JsonRpcCachedProvider> {
         .get_or_init(|| async {
             let chain_state_notification = None;
 
-            create_client(
-                &public_read_env_value("https://mainnet.gateway.tenderly.co")
-                    .unwrap_or("https://mainnet.gateway.tenderly.co".to_string()),
+            create_client_with_shared_tip_logs(
+                "ethereum",
+                &[public_read_env_value("https://mainnet.gateway.tenderly.co")
+                    .unwrap_or("https://mainnet.gateway.tenderly.co".to_string())],
                 1,
                 None,
                 None,
@@ -62,6 +68,11 @@ pub async fn get_ethereum_provider_cache() -> Arc<JsonRpcCachedProvider> {
                 HeaderMap::new(),
                 None,
                 chain_state_notification,
+                Some(SharedTipLogsSettings {
+                    empty_retry_deadline_ms: 7000,
+                    cache_blocks: 32,
+                    bloom_trusted: true,
+                }),
             )
             .await
             .expect("Error creating provider")

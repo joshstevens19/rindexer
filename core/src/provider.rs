@@ -6,7 +6,7 @@ use alloy::rpc::types::{Filter, ValueOrArray};
 use alloy::transports::mock::Asserter;
 use alloy::{
     eips::{BlockId, BlockNumberOrTag},
-    primitives::{Address, Bytes, TxHash, U256, U64},
+    primitives::{Address, Bytes, TxHash, B256, U256, U64},
     providers::{
         ext::TraceApi,
         fillers::{BlobGasFiller, ChainIdFiller, FillProvider, GasFiller, JoinFill, NonceFiller},
@@ -44,13 +44,20 @@ use std::{
 use thiserror::Error;
 use tokio::sync::{broadcast::Sender, Mutex, Semaphore};
 use tokio::task::JoinError;
-use tracing::{debug, debug_span, error, Instrument};
+use tower::Layer;
+use tracing::{debug, debug_span, error, info, warn, Instrument};
 use url::Url;
 
 use async_trait::async_trait;
 
+use crate::endpoint_failover::{
+    redact_rpc_url, rpc_endpoint_event_sender, spawn_lag_prober, EndpointHealth,
+    EndpointHealthSnapshot, FailoverService, FailoverState, PROBE_INTERVAL,
+};
 use crate::helpers::chunk_hashset;
-use crate::layer_extensions::RpcLoggingLayer;
+use crate::indexer::reorg::reorg_safe_distance_for_chain;
+use crate::indexer::tip_logs::{BlockLinks, BlockLogsSource, SharedTipLogs, SharedTipLogsSettings};
+use crate::layer_extensions::{RpcLoggingLayer, RpcLoggingService};
 use crate::manifest::network::{AddressFiltering, BlockPollFrequency};
 use crate::metrics::rpc as rpc_metrics;
 use crate::{event::RindexerEventFilter, manifest::core::Manifest};
@@ -60,11 +67,46 @@ use crate::{event::RindexerEventFilter, manifest::core::Manifest};
 /// `JsonRpcCachedProvider` is the production implementation (with caching,
 /// batching, metrics, etc.).  Tests can supply a [`MockChainProvider`] that
 /// returns canned data without touching the network.
+// `async_trait` expands every `async fn` into a `#[must_use]` boxed future; the methods already
+// return `Result`, which clippy on Rust 1.99 reports as a double `must_use`.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ChainProvider: Send + Sync + Debug {
     fn chain(&self) -> Chain;
     fn max_block_range(&self) -> Option<U64>;
     fn chain_state_notification(&self) -> Option<Sender<ChainStateNotification>>;
+
+    /// Signal from the indexing loops that the active rpc endpoint looks
+    /// unhealthy (stalled chain tip, repeated `get_latest_block` failures).
+    /// Providers backed by a failover transport mark the endpoint degraded
+    /// and switch to an alternative when one exists; the default is a no-op.
+    fn flag_active_endpoint_degraded(&self, _reason: &str) {}
+
+    /// Monotonic count of endpoint failovers performed by the underlying
+    /// transport since boot. The indexing loops poll this to notice a switch
+    /// and reset endpoint-specific state (block range shrink state, the
+    /// reorg hash window). Always 0 for single-endpoint providers.
+    fn endpoint_switches(&self) -> u64 {
+        0
+    }
+
+    /// Per-endpoint health snapshots (active endpoint, gate state, chain-id
+    /// verification status, observed tip, last error) for the transport
+    /// backing this provider. Urls are credential-redacted. Empty for
+    /// providers without a failover transport (IPC/reth, mocks).
+    fn rpc_health(&self) -> Vec<EndpointHealthSnapshot> {
+        Vec::new()
+    }
+
+    /// How long the provider may cache the latest block; zero means no caching.
+    fn block_poll_frequency(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// The network's shared tip-block log cache; `None` keeps the per-stream tip `eth_getLogs`.
+    fn shared_tip_logs(&self) -> Option<Arc<SharedTipLogs>> {
+        None
+    }
 
     async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError>;
     async fn get_block_number(&self) -> Result<U64, ProviderError>;
@@ -119,6 +161,20 @@ const DEFAULT_RPC_SUPPORTED_ACCOUNT_FILTERS: usize = 1000;
 /// Maximum RPC batching size available for the provider.
 pub const RPC_CHUNK_SIZE: usize = 1000;
 
+/// Maximum retries the transport-level retry layer performs on retryable
+/// (rate-limit shaped) errors before surfacing the error.
+///
+/// This used to be 5000, which meant a sick endpoint could spin inside the
+/// retry layer for hours and neither the failover transport nor the indexing
+/// loops (which have their own recovery: range halving, 1s poll retries)
+/// ever saw the error. Kept in single digits so persistent failure surfaces
+/// quickly; the failover layer owns persistence across endpoints.
+pub(crate) const MAX_RATE_LIMIT_RETRIES: u32 = 5;
+
+// Compile-time guard on the retune: single digits or the failover layer and
+// the indexing loops never see persistent endpoint failure.
+const _: () = assert!(MAX_RATE_LIMIT_RETRIES <= 9);
+
 /// Recommended chunk sizes for batch RPC requests.
 /// See: https://www.alchemy.com/docs/best-practices-when-using-alchemy#2-avoid-high-batch-cardinality
 pub const RECOMMENDED_RPC_CHUNK_SIZE: usize = 50;
@@ -134,6 +190,11 @@ pub struct JsonRpcCachedProvider {
     address_filtering: Option<AddressFiltering>,
     pub max_block_range: Option<U64>,
     pub chain_state_notification: Option<Sender<ChainStateNotification>>,
+    /// Present when the provider dials more than one HTTP endpoint through
+    /// the failover transport. `None` for IPC/reth and single-purpose mock
+    /// providers.
+    failover: Option<Arc<FailoverState>>,
+    shared_tip_logs: Option<Arc<SharedTipLogs>>,
 }
 
 #[derive(Error, Debug)]
@@ -682,9 +743,11 @@ impl JsonRpcCachedProvider {
             self.provider.get_logs(&filter).await
         });
 
-        let chunked_logs = try_join_all(logs_futures).await?;
+        let mut logs = try_join_all(logs_futures).await?.concat();
+        // Chunks can have different last matching blocks, so order them before callers read `last()`.
+        logs.sort_unstable_by_key(|log| (log.block_number, log.transaction_index, log.log_index));
 
-        Ok(chunked_logs.concat())
+        Ok(logs)
     }
 
     /// Gets all logs for a given filter and then filters by addresses in memory
@@ -710,6 +773,28 @@ impl JsonRpcCachedProvider {
         self.chain_state_notification.clone()
     }
 
+    /// Per-endpoint health snapshots for the failover transport backing this
+    /// provider. Empty for single-endpoint (IPC/reth) providers.
+    pub fn rpc_health(&self) -> Vec<EndpointHealthSnapshot> {
+        self.failover.as_ref().map(|failover| failover.snapshot()).unwrap_or_default()
+    }
+
+    /// Monotonic count of endpoint failovers performed by the underlying
+    /// transport since boot. Always 0 for single-endpoint providers.
+    pub fn endpoint_switches(&self) -> u64 {
+        self.failover.as_ref().map(|failover| failover.endpoint_switches()).unwrap_or(0)
+    }
+
+    /// Signal from the indexing loops that the active endpoint looks
+    /// unhealthy (stalled chain tip, repeated `get_latest_block` failures).
+    /// Marks the endpoint degraded and fails over when an alternative
+    /// endpoint is available. No-op for single-endpoint providers.
+    pub fn flag_active_endpoint_degraded(&self, reason: &str) {
+        if let Some(failover) = &self.failover {
+            failover.flag_active_degraded(reason);
+        }
+    }
+
     #[cfg(test)]
     pub fn mock(chain_id: u64) -> Arc<Self> {
         let (provider, _asserter) = Self::mock_with_asserter(chain_id);
@@ -728,6 +813,33 @@ impl JsonRpcCachedProvider {
     /// ```
     #[cfg(test)]
     pub fn mock_with_asserter(chain_id: u64) -> (Arc<Self>, Asserter) {
+        Self::mock_with_asserter_and_filtering(chain_id, None)
+    }
+
+    #[cfg(test)]
+    pub fn mock_with_asserter_and_address_filtering(
+        chain_id: u64,
+        address_filtering: AddressFiltering,
+    ) -> (Arc<Self>, Asserter) {
+        Self::mock_with_asserter_and_filtering(chain_id, Some(address_filtering))
+    }
+
+    #[cfg(all(test, feature = "hypersync"))]
+    pub fn mock_with_shared_tip_logs(
+        chain_id: u64,
+        shared_tip_logs: Arc<SharedTipLogs>,
+    ) -> (Arc<Self>, Asserter) {
+        let (cached, asserter) = Self::mock_with_asserter(chain_id);
+        let mut cached = Arc::into_inner(cached).expect("a freshly built mock has one owner");
+        cached.shared_tip_logs = Some(shared_tip_logs);
+        (Arc::new(cached), asserter)
+    }
+
+    #[cfg(test)]
+    fn mock_with_asserter_and_filtering(
+        chain_id: u64,
+        address_filtering: Option<AddressFiltering>,
+    ) -> (Arc<Self>, Asserter) {
         let chain = Chain::from(chain_id);
         let asserter = Asserter::new();
         let client = RpcClient::mocked(asserter.clone());
@@ -742,12 +854,54 @@ impl JsonRpcCachedProvider {
             is_zk_chain,
             chain,
             block_poll_frequency: None,
-            address_filtering: None,
+            address_filtering,
             max_block_range: None,
             chain_state_notification: None,
+            failover: None,
+            shared_tip_logs: None,
         });
 
         (cached, asserter)
+    }
+}
+
+/// The shared tip-block fetcher's source: one unfiltered `eth_getLogs` per block through the raw
+/// provider, counted like every other `eth_getLogs`.
+#[derive(Debug)]
+pub struct RpcBlockLogsSource {
+    network: String,
+    provider: Arc<RindexerProvider>,
+}
+
+#[async_trait]
+impl BlockLogsSource for RpcBlockLogsSource {
+    async fn block_logs(&self, block: u64) -> Result<Vec<Log>, ProviderError> {
+        let start = Instant::now();
+        let filter = Filter::new().from_block(block).to_block(block);
+        let logs = self.provider.get_logs(&filter).await.map_err(ProviderError::from);
+        rpc_metrics::record_rpc_request(
+            &self.network,
+            "eth_getLogs",
+            logs.is_ok(),
+            start.elapsed().as_secs_f64(),
+        );
+        logs
+    }
+
+    async fn block_header(&self, hash: B256) -> Result<Option<BlockLinks>, ProviderError> {
+        let start = Instant::now();
+        let block = self.provider.get_block_by_hash(hash).await.map_err(ProviderError::from);
+        rpc_metrics::record_rpc_request(
+            &self.network,
+            "eth_getBlockByHash",
+            block.is_ok(),
+            start.elapsed().as_secs_f64(),
+        );
+        Ok(block?.map(|block| BlockLinks {
+            number: block.header.number,
+            parent_hash: block.header.parent_hash,
+            logs_bloom: block.header.logs_bloom,
+        }))
     }
 }
 
@@ -763,6 +917,26 @@ impl ChainProvider for JsonRpcCachedProvider {
 
     fn chain_state_notification(&self) -> Option<Sender<ChainStateNotification>> {
         self.chain_state_notification.clone()
+    }
+
+    fn flag_active_endpoint_degraded(&self, reason: &str) {
+        JsonRpcCachedProvider::flag_active_endpoint_degraded(self, reason)
+    }
+
+    fn endpoint_switches(&self) -> u64 {
+        JsonRpcCachedProvider::endpoint_switches(self)
+    }
+
+    fn rpc_health(&self) -> Vec<EndpointHealthSnapshot> {
+        JsonRpcCachedProvider::rpc_health(self)
+    }
+
+    fn block_poll_frequency(&self) -> Duration {
+        JsonRpcCachedProvider::block_poll_frequency(self)
+    }
+
+    fn shared_tip_logs(&self) -> Option<Arc<SharedTipLogs>> {
+        self.shared_tip_logs.clone()
     }
 
     async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError> {
@@ -851,6 +1025,26 @@ impl<T: ChainProvider + ?Sized> ChainProvider for Arc<T> {
         (**self).chain_state_notification()
     }
 
+    fn flag_active_endpoint_degraded(&self, reason: &str) {
+        (**self).flag_active_endpoint_degraded(reason)
+    }
+
+    fn endpoint_switches(&self) -> u64 {
+        (**self).endpoint_switches()
+    }
+
+    fn rpc_health(&self) -> Vec<EndpointHealthSnapshot> {
+        (**self).rpc_health()
+    }
+
+    fn block_poll_frequency(&self) -> Duration {
+        (**self).block_poll_frequency()
+    }
+
+    fn shared_tip_logs(&self) -> Option<Arc<SharedTipLogs>> {
+        (**self).shared_tip_logs()
+    }
+
     async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError> {
         (**self).get_latest_block().await
     }
@@ -923,10 +1117,11 @@ impl<T: ChainProvider + ?Sized> ChainProvider for Arc<T> {
 /// A mock implementation of [`ChainProvider`] for testing.
 ///
 /// Use the builder methods to configure canned responses, then pass to
-/// functions that accept `impl ChainProvider`.
-#[cfg(test)]
+/// functions that accept `impl ChainProvider`. Compiled unconditionally so
+/// embedders (e.g. rflow) can drive registry/callback tests without a chain.
 pub mod mock {
     use super::*;
+    use std::collections::VecDeque;
 
     #[derive(Debug)]
     pub struct MockChainProvider {
@@ -934,9 +1129,14 @@ pub mod mock {
         max_block_range: Option<U64>,
         logs: Vec<Log>,
         blocks: Vec<Arc<AnyRpcBlock>>,
+        block_batches: Option<std::sync::Mutex<VecDeque<Vec<AnyRpcBlock>>>>,
         block_number: U64,
         receipts: Vec<AnyTransactionReceipt>,
         traces: Vec<LocalizedTransactionTrace>,
+        flagged_endpoint_reasons: std::sync::Mutex<Vec<String>>,
+        endpoint_switches: std::sync::atomic::AtomicU64,
+        shared_tip_logs: Option<Arc<SharedTipLogs>>,
+        head_limit: std::sync::atomic::AtomicU64,
     }
 
     impl MockChainProvider {
@@ -946,10 +1146,32 @@ pub mod mock {
                 max_block_range: None,
                 logs: vec![],
                 blocks: vec![],
+                block_batches: None,
                 block_number: U64::ZERO,
                 receipts: vec![],
                 traces: vec![],
+                flagged_endpoint_reasons: std::sync::Mutex::new(vec![]),
+                endpoint_switches: std::sync::atomic::AtomicU64::new(0),
+                shared_tip_logs: None,
+                head_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             }
+        }
+
+        /// Hide blocks above `number` from `get_latest_block`, so a test can
+        /// hold the head and then let new blocks land.
+        pub fn set_head(&self, number: u64) {
+            self.head_limit.store(number, std::sync::atomic::Ordering::Release);
+        }
+
+        /// Reasons passed to `flag_active_endpoint_degraded`, in call order.
+        pub fn flagged_endpoint_reasons(&self) -> Vec<String> {
+            self.flagged_endpoint_reasons.lock().expect("mutex poisoned").clone()
+        }
+
+        /// Simulate an endpoint failover on this provider (bumps the counter
+        /// returned by `ChainProvider::endpoint_switches`).
+        pub fn bump_endpoint_switches(&self) {
+            self.endpoint_switches.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
 
         pub fn with_block_number(mut self, n: u64) -> Self {
@@ -967,6 +1189,12 @@ pub mod mock {
             self
         }
 
+        /// Return successive block batches from `get_block_by_number_batch` calls.
+        pub fn with_block_batches(mut self, batches: Vec<Vec<AnyRpcBlock>>) -> Self {
+            self.block_batches = Some(std::sync::Mutex::new(batches.into_iter().collect()));
+            self
+        }
+
         pub fn with_traces(mut self, traces: Vec<LocalizedTransactionTrace>) -> Self {
             self.traces = traces;
             self
@@ -974,6 +1202,11 @@ pub mod mock {
 
         pub fn with_max_block_range(mut self, range: u64) -> Self {
             self.max_block_range = Some(U64::from(range));
+            self
+        }
+
+        pub fn with_shared_tip_logs(mut self, handle: Arc<SharedTipLogs>) -> Self {
+            self.shared_tip_logs = Some(handle);
             self
         }
     }
@@ -992,8 +1225,26 @@ pub mod mock {
             None
         }
 
+        fn flag_active_endpoint_degraded(&self, reason: &str) {
+            self.flagged_endpoint_reasons.lock().expect("mutex poisoned").push(reason.to_string());
+        }
+
+        fn endpoint_switches(&self) -> u64 {
+            self.endpoint_switches.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn shared_tip_logs(&self) -> Option<Arc<SharedTipLogs>> {
+            self.shared_tip_logs.clone()
+        }
+
         async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError> {
-            Ok(self.blocks.iter().max_by_key(|b| b.inner.number()).cloned())
+            let head_limit = self.head_limit.load(std::sync::atomic::Ordering::Acquire);
+            Ok(self
+                .blocks
+                .iter()
+                .filter(|b| b.inner.number() <= head_limit)
+                .max_by_key(|b| b.inner.number())
+                .cloned())
         }
 
         async fn get_block_number(&self) -> Result<U64, ProviderError> {
@@ -1041,11 +1292,17 @@ pub mod mock {
         ) -> Result<Vec<AnyRpcBlock>, ProviderError> {
             use std::collections::HashSet;
             let requested: HashSet<u64> = block_numbers.iter().map(|n| n.to::<u64>()).collect();
-            Ok(self
-                .blocks
-                .iter()
-                .filter(|b| requested.contains(&b.inner.number()))
-                .map(|b| (**b).clone())
+            let blocks = match &self.block_batches {
+                Some(batches) => batches
+                    .lock()
+                    .expect("mock block batches lock should not be poisoned")
+                    .pop_front()
+                    .unwrap_or_default(),
+                None => self.blocks.iter().map(|block| (**block).clone()).collect(),
+            };
+            Ok(blocks
+                .into_iter()
+                .filter(|block| requested.contains(&block.inner.number()))
                 .collect())
         }
 
@@ -1141,18 +1398,29 @@ fn ensure_rpc_url_not_empty(
 
 pub fn validate_manifest_network_rpc_urls(manifest: &Manifest) -> Result<(), RetryClientError> {
     for network in &manifest.networks {
-        ensure_rpc_url_not_empty(
-            format!("`{}` (chain_id {})", network.name, network.chain_id),
-            &network.rpc,
-        )?;
+        for rpc_url in network.rpc.iter() {
+            ensure_rpc_url_not_empty(
+                format!("`{}` (chain_id {})", network.name, network.chain_id),
+                rpc_url,
+            )?;
+        }
     }
 
     Ok(())
 }
 
+/// The per-endpoint transport used inside the failover service for HTTP
+/// networks: the logging layer (which feeds endpoint health) over a plain
+/// HTTP transport.
+type HttpEndpointTransport = RpcLoggingService<Http<Client>>;
+
+/// Creates a network provider without the shared tip-block log fetch: its live streams issue
+/// their own tip `eth_getLogs`. Same multi-url signature this branch already publishes;
+/// regenerated typings call [`create_client_with_shared_tip_logs`].
 #[allow(clippy::too_many_arguments)]
 pub async fn create_client(
-    rpc_url: &str,
+    network: &str,
+    rpc_urls: &[String],
     chain_id: u64,
     compute_units_per_second: Option<u64>,
     max_block_range: Option<U64>,
@@ -1161,15 +1429,69 @@ pub async fn create_client(
     address_filtering: Option<AddressFiltering>,
     chain_state_notification: Option<Sender<ChainStateNotification>>,
 ) -> Result<Arc<JsonRpcCachedProvider>, RetryClientError> {
-    ensure_rpc_url_not_empty(format!("chain_id {chain_id}"), rpc_url)?;
+    create_client_with_shared_tip_logs(
+        network,
+        rpc_urls,
+        chain_id,
+        compute_units_per_second,
+        max_block_range,
+        block_poll_frequency,
+        custom_headers,
+        address_filtering,
+        chain_state_notification,
+        None,
+    )
+    .await
+}
+
+/// [`create_client`] plus the network's resolved `shared_tip_logs` settings (`None` disables the
+/// shared tip-block log fetch for this provider).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_client_with_shared_tip_logs(
+    network: &str,
+    rpc_urls: &[String],
+    chain_id: u64,
+    compute_units_per_second: Option<u64>,
+    max_block_range: Option<U64>,
+    block_poll_frequency: Option<BlockPollFrequency>,
+    custom_headers: HeaderMap,
+    address_filtering: Option<AddressFiltering>,
+    chain_state_notification: Option<Sender<ChainStateNotification>>,
+    shared_tip_logs: Option<SharedTipLogsSettings>,
+) -> Result<Arc<JsonRpcCachedProvider>, RetryClientError> {
+    for rpc_url in rpc_urls {
+        ensure_rpc_url_not_empty(format!("chain_id {chain_id}"), rpc_url)?;
+    }
 
     let chain = Chain::from(chain_id);
 
-    let (client, provider) = if rpc_url.ends_with(".ipc") {
-        let ipc = IpcConnect::new(rpc_url.to_string());
-        let retry_layer =
-            RetryBackoffLayer::new(5000, 1000, compute_units_per_second.unwrap_or(660));
-        let logging_layer = RpcLoggingLayer::new(chain_id, rpc_url.to_string());
+    let Some(primary_url) = rpc_urls.first() else {
+        return Err(RetryClientError::ProviderCantBeCreated(
+            network.to_string(),
+            "no rpc urls configured".to_string(),
+        ));
+    };
+
+    let retry_layer = RetryBackoffLayer::new(
+        MAX_RATE_LIMIT_RETRIES,
+        1000,
+        compute_units_per_second.unwrap_or(660),
+    );
+
+    let (client, provider, failover) = if primary_url.ends_with(".ipc") {
+        // IPC endpoints (usually a local reth node) are excluded from
+        // failover pools - there is no meaningful fallback for a node the
+        // indexer is co-located with.
+        if rpc_urls.len() > 1 {
+            warn!(
+                "network {} uses an IPC endpoint; ignoring {} additional rpc url(s) - IPC networks are excluded from failover",
+                network,
+                rpc_urls.len() - 1
+            );
+        }
+
+        let ipc = IpcConnect::new(primary_url.to_string());
+        let logging_layer = RpcLoggingLayer::new(chain_id, redact_rpc_url(primary_url));
 
         let rpc_client =
             RpcClient::builder().layer(retry_layer).layer(logging_layer).ipc(ipc.clone()).await?;
@@ -1177,41 +1499,103 @@ pub async fn create_client(
         let provider =
             ProviderBuilder::new().network::<AnyNetwork>().connect_ipc(ipc).await.map_err(|e| {
                 RetryClientError::ProviderCantBeCreated(
-                    rpc_url.to_string(),
+                    primary_url.to_string(),
                     format!("IPC connection failed: {e}"),
                 )
             })?;
 
-        (rpc_client, provider)
+        (rpc_client, provider, None)
     } else {
-        let rpc_url = Url::parse(rpc_url).map_err(|e| {
-            RetryClientError::ProviderCantBeCreated(rpc_url.to_string(), e.to_string())
-        })?;
-
         let client_with_auth = Client::builder()
             .default_headers(custom_headers)
             .timeout(Duration::from_secs(90))
             .build()?;
 
-        let logging_layer = RpcLoggingLayer::new(chain_id, rpc_url.to_string());
-        let http = Http::with_client(client_with_auth, rpc_url);
-        let retry_layer =
-            RetryBackoffLayer::new(5000, 1000, compute_units_per_second.unwrap_or(660));
-        let rpc_client =
-            RpcClient::builder().layer(retry_layer).layer(logging_layer).transport(http, false);
+        let mut healths: Vec<Arc<EndpointHealth>> = Vec::with_capacity(rpc_urls.len());
+        let mut transports: Vec<HttpEndpointTransport> = Vec::with_capacity(rpc_urls.len());
+        let mut verifiers: Vec<RpcClient> = Vec::with_capacity(rpc_urls.len());
+
+        for rpc_url in rpc_urls {
+            if rpc_url.ends_with(".ipc") {
+                warn!(
+                    "network {} mixes an IPC url into its rpc fallbacks; ignoring {} - IPC endpoints are excluded from failover pools",
+                    network,
+                    redact_rpc_url(rpc_url)
+                );
+                continue;
+            }
+
+            let parsed_url = Url::parse(rpc_url).map_err(|e| {
+                RetryClientError::ProviderCantBeCreated(redact_rpc_url(rpc_url), e.to_string())
+            })?;
+
+            let health = Arc::new(EndpointHealth::new(rpc_url));
+            // The logging layer must not see the raw url. Fallback endpoints
+            // are probed continuously, so a key in the path or query would
+            // otherwise land in slow-call and error logs even when the
+            // endpoint never serves indexing traffic. `with_health` also
+            // scrubs transport errors, which embed the request url.
+            let transport = RpcLoggingLayer::new(chain_id, health.redacted_url().to_string())
+                .with_health(Arc::clone(&health))
+                .layer(Http::with_client(client_with_auth.clone(), parsed_url));
+
+            // A thin per-endpoint client reused for lazy chain-id
+            // verification and background tip probing.
+            verifiers.push(RpcClient::new(transport.clone(), false));
+            transports.push(transport);
+            healths.push(health);
+        }
+
+        if transports.is_empty() {
+            return Err(RetryClientError::ProviderCantBeCreated(
+                network.to_string(),
+                "no usable http rpc urls configured".to_string(),
+            ));
+        }
+
+        let failover_state = Arc::new(FailoverState::new(
+            network.to_string(),
+            chain_id,
+            healths,
+            rpc_endpoint_event_sender(),
+        ));
+
+        // Multi-endpoint networks get a background prober: it polls
+        // eth_blockNumber on every endpoint so a lagging-but-alive endpoint
+        // is evicted (and later restored) even when requests keep
+        // succeeding. The lag threshold defaults to the chain's reorg safe
+        // distance - beyond that a lagging endpoint endangers the reorg
+        // window, not just freshness.
+        if transports.len() > 1 {
+            spawn_lag_prober(
+                &failover_state,
+                verifiers.clone(),
+                reorg_safe_distance_for_chain(chain_id),
+                PROBE_INTERVAL,
+            );
+        }
+
+        let failover_service =
+            FailoverService::new(Arc::clone(&failover_state), transports, verifiers);
+
+        let rpc_client = RpcClient::builder().layer(retry_layer).transport(failover_service, false);
         let provider =
             ProviderBuilder::new().network::<AnyNetwork>().connect_client(rpc_client.clone());
 
-        (rpc_client, provider)
+        (rpc_client, provider, Some(failover_state))
     };
 
+    // Endpoints are lazily chain-id verified inside the failover transport,
+    // so this first call both confirms connectivity and - because only
+    // verified endpoints may serve - that the answering endpoint is on the
+    // configured chain. Boot only fails when no endpoint can serve at all.
     let real_rpc_chain_id = provider.get_chain_id().await.map_err(|e| {
         RetryClientError::CouldNotConnectClient(RpcError::LocalUsageError(Box::new(e)))
     })?;
 
     if real_rpc_chain_id != chain_id {
         return Err(RetryClientError::InvalidClientChainId(
-            rpc_url.to_string(),
+            redact_rpc_url(primary_url),
             chain_id,
             real_rpc_chain_id,
         ));
@@ -1231,8 +1615,17 @@ pub async fn create_client(
         }
     };
 
+    let provider = Arc::new(provider);
+    let shared_tip_logs = match shared_tip_logs {
+        Some(settings) => Some(shared_tip_logs_handle(chain, Arc::clone(&provider), settings)),
+        None => {
+            info!("shared tip logs disabled for {chain}");
+            None
+        }
+    };
+
     Ok(Arc::new(JsonRpcCachedProvider {
-        provider: Arc::new(provider),
+        provider,
         cache: Mutex::new(None),
         max_block_range,
         client,
@@ -1241,7 +1634,24 @@ pub async fn create_client(
         block_poll_frequency,
         address_filtering,
         chain_state_notification,
+        failover,
+        shared_tip_logs,
     }))
+}
+
+/// Builds the network's shared tip-block cache and logs the boot line operators grep for.
+fn shared_tip_logs_handle(
+    chain: Chain,
+    provider: Arc<RindexerProvider>,
+    settings: SharedTipLogsSettings,
+) -> Arc<SharedTipLogs> {
+    let network = chain.to_string();
+    info!(
+        "shared tip logs enabled for {network} (empty_retry_deadline_ms={}, cache_blocks={}, bloom_trusted={})",
+        settings.empty_retry_deadline_ms, settings.cache_blocks, settings.bloom_trusted
+    );
+    let source = RpcBlockLogsSource { network: network.clone(), provider };
+    SharedTipLogs::new(&network, Arc::new(source), settings)
 }
 
 pub async fn get_chain_id(rpc_url: &str) -> Result<U256, RpcError<TransportErrorKind>> {
@@ -1265,7 +1675,7 @@ impl CreateNetworkProvider {
     ) -> Result<Vec<CreateNetworkProvider>, RetryClientError> {
         let provider_futures = manifest.networks.iter().map(|network| async move {
             #[cfg(not(feature = "reth"))]
-            let provider_url = network.rpc.clone();
+            let provider_urls: Vec<String> = network.rpc.all().to_vec();
 
             #[cfg(not(feature = "reth"))]
             let reth_tx: Option<Sender<ChainStateNotification>> = None;
@@ -1278,22 +1688,25 @@ impl CreateNetworkProvider {
             })?;
 
             // if reth is enabled and started successfully, we can use the reth ipc path to create a provider.
-            // else, we will use the rpc url provided in the manifest.
+            // else, we will use the rpc urls provided in the manifest.
             #[cfg(feature = "reth")]
-            let provider_url = if reth_tx.is_some() {
-                network.get_reth_ipc_path().unwrap()
+            let provider_urls: Vec<String> = if reth_tx.is_some() {
+                vec![network.get_reth_ipc_path().unwrap()]
             } else {
-                network.rpc.clone()
+                network.rpc.all().to_vec()
             };
 
-            ensure_rpc_url_not_empty(
-                format!("`{}` (chain_id {})", network.name, network.chain_id),
-                &provider_url,
-            )?;
+            for provider_url in &provider_urls {
+                ensure_rpc_url_not_empty(
+                    format!("`{}` (chain_id {})", network.name, network.chain_id),
+                    provider_url,
+                )?;
+            }
 
             // create the provider
-            let provider = create_client(
-                &provider_url,
+            let provider = create_client_with_shared_tip_logs(
+                &network.name,
+                &provider_urls,
                 network.chain_id,
                 network.compute_units_per_second,
                 network.max_block_range,
@@ -1301,12 +1714,14 @@ impl CreateNetworkProvider {
                 manifest.get_custom_headers(),
                 network.get_logs_settings.clone().map(|settings| settings.address_filtering),
                 reth_tx.clone(),
+                SharedTipLogsSettings::resolve(network),
             )
             .await?;
 
             // When hypersync is configured, historical log fetching is served by
             // HyperSync with the RPC provider handling everything else.
             let client: Arc<dyn ChainProvider> = match &network.hypersync {
+                #[cfg(feature = "hypersync")]
                 Some(hypersync_config) => {
                     crate::hypersync::create_hypersync_provider(
                         hypersync_config,
@@ -1316,6 +1731,13 @@ impl CreateNetworkProvider {
                         provider,
                     )
                     .await?
+                }
+                #[cfg(not(feature = "hypersync"))]
+                Some(_) => {
+                    return Err(RetryClientError::HypersyncClientCantBeCreated(
+                        network.name.clone(),
+                        "enable the hypersync Cargo feature".into(),
+                    ))
                 }
                 None => provider,
             };
@@ -1348,6 +1770,21 @@ pub fn get_network_provider<'a>(
 mod tests {
     use super::mock::MockChainProvider;
     use super::*;
+    use crate::event::contract_setup::AddressDetails;
+    use crate::manifest::network::AddressFiltering;
+    use alloy::primitives::{Log as PrimitiveLog, B256};
+    use alloy::rpc::types::ValueOrArray;
+
+    #[test]
+    fn block_poll_frequency_survives_provider_wrapping() {
+        let (mut provider, _) = JsonRpcCachedProvider::mock_with_asserter(1);
+        Arc::get_mut(&mut provider).unwrap().block_poll_frequency =
+            Some(BlockPollFrequency::PollRateMs { millis: 600_000 });
+        assert_eq!(ChainProvider::block_poll_frequency(&provider), Duration::from_secs(600));
+        let provider: Arc<dyn ChainProvider> = provider;
+        assert_eq!(provider.block_poll_frequency(), Duration::from_secs(600));
+        assert_eq!(MockChainProvider::new(1).block_poll_frequency(), Duration::ZERO);
+    }
 
     #[test]
     fn mock_chain_provider_defaults() {
@@ -1395,9 +1832,19 @@ mod tests {
 
     #[tokio::test]
     async fn create_client_rejects_empty_rpc_url_before_url_parsing() {
-        let error = create_client("", 1301, None, None, None, HeaderMap::new(), None, None)
-            .await
-            .unwrap_err();
+        let error = create_client(
+            "unichain_sepolia",
+            &["".to_string()],
+            1301,
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert!(matches!(error, RetryClientError::RpcUrlEmpty { .. }));
         let message = error.to_string();
@@ -1609,5 +2056,103 @@ mod tests {
         // No response pushed — should return Err
         let result = provider.get_latest_block().await;
         assert!(result.is_err(), "expected Err when asserter queue is empty");
+    }
+
+    fn make_log_at(block_number: u64, log_index: u64) -> Log {
+        Log {
+            inner: PrimitiveLog { address: Address::ZERO, data: Default::default() },
+            block_hash: None,
+            block_number: Some(block_number),
+            block_timestamp: None,
+            transaction_hash: None,
+            transaction_index: None,
+            log_index: Some(log_index),
+            removed: false,
+        }
+    }
+
+    fn address_filter(addresses: Vec<Address>) -> RindexerEventFilter {
+        RindexerEventFilter::new_address_filter(
+            &B256::ZERO,
+            "TestEvent",
+            &AddressDetails { address: ValueOrArray::Array(addresses), indexed_filters: None },
+            U64::from(100),
+            U64::from(500),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mock_with_asserter_get_logs_sorts_address_chunks() {
+        let (provider, asserter) = JsonRpcCachedProvider::mock_with_asserter_and_address_filtering(
+            1,
+            AddressFiltering::MaxAddressPerGetLogsRequest(1),
+        );
+        asserter.push_success(&vec![make_log_at(100, 0), make_log_at(500, 1)]);
+        asserter.push_success(&vec![make_log_at(200, 0)]);
+
+        let filter = address_filter(vec![Address::from([1u8; 20]), Address::from([2u8; 20])]);
+        let logs = provider.get_logs(&filter).await.unwrap();
+
+        let positions = logs
+            .iter()
+            .map(|log| (log.block_number.unwrap(), log.log_index.unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(positions, vec![(100, 0), (200, 0), (500, 1)]);
+    }
+
+    #[tokio::test]
+    async fn mock_with_asserter_get_logs_sorts_address_chunks_by_log_index() {
+        let (provider, asserter) = JsonRpcCachedProvider::mock_with_asserter_and_address_filtering(
+            1,
+            AddressFiltering::MaxAddressPerGetLogsRequest(1),
+        );
+        asserter.push_success(&vec![make_log_at(100, 1)]);
+        asserter.push_success(&vec![make_log_at(100, 0)]);
+
+        let filter = address_filter(vec![Address::from([1u8; 20]), Address::from([2u8; 20])]);
+        let logs = provider.get_logs(&filter).await.unwrap();
+
+        let positions = logs
+            .iter()
+            .map(|log| (log.block_number.unwrap(), log.log_index.unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(positions, vec![(100, 0), (100, 1)]);
+    }
+
+    #[tokio::test]
+    async fn mock_with_asserter_get_logs_sorts_single_address_chunk_by_position() {
+        let (provider, asserter) = JsonRpcCachedProvider::mock_with_asserter_and_address_filtering(
+            1,
+            AddressFiltering::MaxAddressPerGetLogsRequest(10),
+        );
+        let log = |block_number, transaction_index, log_index| {
+            let mut log = make_log_at(block_number, log_index);
+            log.transaction_index = Some(transaction_index);
+            log
+        };
+        asserter.push_success(&vec![
+            log(500, 0, 1),
+            log(100, 1, 0),
+            log(100, 0, 0),
+            log(300, 0, 0),
+        ]);
+
+        let filter = address_filter(vec![Address::from([1u8; 20])]);
+        let logs = provider.get_logs(&filter).await.unwrap();
+
+        let positions = logs
+            .iter()
+            .map(|log| (log.block_number, log.transaction_index, log.log_index))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            positions,
+            vec![
+                (Some(100), Some(0), Some(0)),
+                (Some(100), Some(1), Some(0)),
+                (Some(300), Some(0), Some(0)),
+                (Some(500), Some(0), Some(1)),
+            ]
+        );
     }
 }

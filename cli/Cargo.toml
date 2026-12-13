@@ -1,6 +1,6 @@
 [package]
 name = "rindexer_cli"
-version = "0.43.2"
+version = "1.2.1"
 edition = "2021"
 description = "A no-code or framework to build blazing fast EVM indexers - built in rust."
 license = "MIT"
@@ -28,6 +28,10 @@ rustls = { workspace = true }
 # build
 jemallocator = { version = "0.6.1", package = "tikv-jemallocator", optional = true }
 jemalloc-ctl = { version = "0.6.1", package = "tikv-jemalloc-ctl", optional = true }
+
+[dev-dependencies]
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [profile.release]
 lto = "fat"

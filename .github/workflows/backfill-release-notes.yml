@@ -1,0 +1,40 @@
+name: Backfill GitHub release notes
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "One tag to update, for example v1.2.0. Leave empty for every release."
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Print the planned body for each release and do not edit it."
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  backfill:
+    name: Backfill release notes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Use the changelog from master
+        run: |
+          git fetch --no-tags origin master
+          git checkout origin/master -- documentation/docs/pages/docs/changelog.mdx
+
+      - name: Backfill
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          PYTHONIOENCODING: utf-8
+        run: python3 .github/scripts/backfill-release-notes.py

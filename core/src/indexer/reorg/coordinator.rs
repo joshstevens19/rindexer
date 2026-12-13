@@ -1,24 +1,37 @@
-use std::str::FromStr;
-use std::sync::Arc;
-
+use super::{
+    event_writer_barrier,
+    persistence::ReorgBlockHashPersistence,
+    task::{DerivedTableInfo, DerivedTableRollbackPlan, EventTableInfo, ReorgTask},
+    window::{BlockChainWindow, ParentValidation},
+    ReorgContext,
+};
+use crate::{
+    event::callback_registry::ReorgNotification, metrics::indexing as metrics,
+    provider::ChainProvider, streams::StreamsClients,
+};
 use alloy::primitives::{B256, U64};
 use anyhow::Context;
+use std::{str::FromStr, sync::Arc};
 use tokio::sync::OwnedRwLockWriteGuard;
-use tracing::{info, warn};
-
-use crate::event::callback_registry::ReorgNotification;
-use crate::metrics::indexing as metrics;
-use crate::provider::ChainProvider;
-use crate::streams::StreamsClients;
-
-use super::persistence::ReorgBlockHashPersistence;
-use super::task::{DerivedTableInfo, DerivedTableRollbackPlan, EventTableInfo, ReorgTask};
-use super::window::{BlockChainWindow, ParentValidation};
-use super::{event_writer_barrier, ReorgContext};
+use tracing::{debug, info, warn};
 
 /// Number of blocks between periodic flushes of the in-memory block window to the database.
 /// Balances write frequency against data-loss risk on crash.
 const FLUSH_INTERVAL: u64 = 50;
+
+enum MismatchKind {
+    HeadReplaced,
+    ParentMismatch,
+}
+
+impl MismatchKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MismatchKind::HeadReplaced => "Head",
+            MismatchKind::ParentMismatch => "Parent",
+        }
+    }
+}
 
 pub struct ReorgCoordinator {
     network: String,
@@ -39,6 +52,16 @@ pub struct ReorgCoordinator {
     /// expected to pre-filter out `None`-valued entries at construction time.
     streams_clients: Vec<Arc<Option<StreamsClients>>>,
     blocks_since_flush: u64,
+    /// When `Some(watermark)`, reorg hash validation is suspended following
+    /// an RPC endpoint switch. A lagging replacement endpoint can serve
+    /// different-but-canonical hashes for blocks the previous endpoint
+    /// already validated; treating those as hash mismatches would
+    /// trigger a spurious rollback (DB deletes + stream retractions). While
+    /// suspended, tips at or below the watermark (the last validated window
+    /// block at switch time) are ignored; the first tip past it revalidates
+    /// the whole window against the new endpoint and either resumes cleanly
+    /// or reports the divergence as a real reorg.
+    suspended_below: Option<u64>,
 }
 
 impl ReorgCoordinator {
@@ -63,7 +86,33 @@ impl ReorgCoordinator {
             rollback_writer_guard: None,
             streams_clients,
             blocks_since_flush: 0,
+            suspended_below: None,
         })
+    }
+
+    /// Suspend reorg hash validation because the provider failed over to a
+    /// different RPC endpoint. The watermark is the last validated window
+    /// block: tips at or below it are ignored (a lagging replacement
+    /// endpoint must not be compared against blocks the previous endpoint
+    /// validated), and the first tip past it triggers a full window
+    /// revalidation against the new endpoint before validation resumes.
+    ///
+    /// No-op when the window is empty (nothing validated yet) or validation
+    /// is already suspended (the watermark cannot move while suspended -
+    /// nothing is inserted).
+    pub fn suspend_for_endpoint_switch(&mut self) {
+        if self.suspended_below.is_some() {
+            return;
+        }
+        let Some(watermark) = self.window.latest_block() else {
+            return;
+        };
+        self.suspended_below = Some(watermark);
+        warn!(
+            network = %self.network,
+            watermark,
+            "RPC endpoint switched - suspending reorg hash validation until the new endpoint's tip passes the last validated block"
+        );
     }
 
     pub(crate) fn with_rollback_plan(mut self, rollback_plan: DerivedTableRollbackPlan) -> Self {
@@ -79,6 +128,42 @@ impl ReorgCoordinator {
         block_hash: B256,
         parent_hash: B256,
     ) -> anyhow::Result<Option<ReorgTask>> {
+        if let Some(watermark) = self.suspended_below {
+            if block_number <= watermark {
+                // The replacement endpoint is still behind the blocks the
+                // previous endpoint validated. Its (possibly
+                // different-but-canonical) hashes must not be compared
+                // against the window - ignore the tip until it passes the
+                // watermark.
+                debug!(
+                    network = %self.network,
+                    block_number,
+                    watermark,
+                    "Ignoring tip at/below the validated watermark while reorg validation is suspended (endpoint switch)"
+                );
+                return Ok(None);
+            }
+            if let Some(task) = self.resume_after_endpoint_switch(watermark).await? {
+                return Ok(Some(task));
+            }
+        }
+
+        // Only a height the window already holds matters: a new height (`None`) or the same
+        // hash again falls through to parent validation, while a different hash at a stored
+        // height means the head was replaced, which is a reorg.
+        if let Some(&(stored_block_hash, _)) = self.window.get(block_number) {
+            if block_hash != stored_block_hash {
+                return self
+                    .handle_mismatch(
+                        block_number,
+                        stored_block_hash,
+                        block_hash,
+                        MismatchKind::HeadReplaced,
+                    )
+                    .await;
+            }
+        }
+
         match self.window.validate_parent(block_number, parent_hash) {
             ParentValidation::Valid => {
                 self.window.insert(block_number, block_hash, parent_hash);
@@ -124,7 +209,12 @@ impl ReorgCoordinator {
                                 {
                                     ParentValidation::Mismatch { expected, got } => {
                                         return self
-                                            .handle_mismatch(block_number, expected, got)
+                                            .handle_mismatch(
+                                                block_number,
+                                                expected,
+                                                got,
+                                                MismatchKind::ParentMismatch,
+                                            )
                                             .await;
                                     }
                                     _ => {
@@ -150,9 +240,107 @@ impl ReorgCoordinator {
                 self.insert_or_detect_reorg(block_number, block_hash, parent_hash).await
             }
             ParentValidation::Mismatch { expected, got } => {
-                self.handle_mismatch(block_number, expected, got).await
+                self.handle_mismatch(block_number, expected, got, MismatchKind::ParentMismatch)
+                    .await
             }
         }
+    }
+
+    /// The new endpoint's tip passed the suspension watermark: revalidate the
+    /// whole window against its canonical view before resuming reorg hash
+    /// validation.
+    ///
+    /// - Every window hash the new endpoint confirms → resume cleanly.
+    /// - A divergent hash at or below the watermark → the blocks we indexed
+    ///   from the previous endpoint were orphaned: that is a REAL reorg from
+    ///   this indexer's perspective, so a `ReorgTask` rolling back from the
+    ///   first divergent block is returned.
+    /// - Window cannot be refetched (or no provider) → rebuild the window
+    ///   from scratch: conservative, no rollback without evidence, at the
+    ///   cost of a shallow-reorg detection blind spot for blocks at or below
+    ///   the watermark.
+    async fn resume_after_endpoint_switch(
+        &mut self,
+        watermark: u64,
+    ) -> anyhow::Result<Option<ReorgTask>> {
+        self.suspended_below = None;
+
+        let block_numbers = self.window.block_numbers();
+        if block_numbers.is_empty() {
+            return Ok(None);
+        }
+
+        let Some(provider) = &self.provider else {
+            warn!(
+                network = %self.network,
+                watermark,
+                "No provider available to revalidate the reorg window after an endpoint switch - rebuilding the window from scratch"
+            );
+            self.window.clear();
+            return Ok(None);
+        };
+
+        let block_numbers_u64: Vec<U64> = block_numbers.iter().map(|&n| U64::from(n)).collect();
+        let blocks = match provider.get_block_by_number_batch(&block_numbers_u64, false).await {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                warn!(
+                    network = %self.network,
+                    watermark,
+                    error = %e,
+                    "Failed to refetch the reorg window from the new endpoint - rebuilding the window from scratch (shallow reorgs at or below the watermark will not be detected)"
+                );
+                self.window.clear();
+                return Ok(None);
+            }
+        };
+
+        // Compare the window against the new endpoint's canonical view.
+        // Blocks the endpoint did not return are inconclusive and skipped
+        // rather than treated as divergence.
+        let canonical: std::collections::BTreeMap<u64, B256> =
+            blocks.iter().map(|b| (b.header.number, b.header.hash)).collect();
+
+        let divergence = block_numbers.iter().copied().find(|number| {
+            match (canonical.get(number), self.window.get(*number)) {
+                (Some(canonical_hash), Some((stored_hash, _))) => canonical_hash != stored_hash,
+                _ => false,
+            }
+        });
+
+        let Some(fork_point) = divergence else {
+            info!(
+                network = %self.network,
+                watermark,
+                "Reorg window revalidated after endpoint switch - resuming reorg hash validation"
+            );
+            return Ok(None);
+        };
+
+        // The new endpoint disagrees about blocks we already validated and
+        // indexed: those blocks were orphaned while (or before) we switched.
+        let depth = watermark.saturating_sub(fork_point) + 1;
+        warn!(
+            network = %self.network,
+            fork_point,
+            watermark,
+            depth,
+            "Endpoint switch revealed a reorg - window hashes diverge from the new endpoint's canonical chain"
+        );
+        metrics::record_reorg_detection_source(&self.network, "endpoint_switch");
+        metrics::record_reorg(&self.network, depth);
+
+        let canonical_blocks: Vec<(u64, B256, B256)> =
+            blocks.iter().map(|b| (b.header.number, b.header.hash, b.header.parent_hash)).collect();
+
+        Ok(Some(ReorgTask {
+            network: self.network.clone(),
+            fork_point,
+            detection_point: watermark,
+            event_tables: self.event_tables.clone(),
+            derived_tables: self.derived_tables.clone(),
+            canonical_blocks,
+        }))
     }
 
     /// Insert a block after validation, or trigger reorg detection on mismatch.
@@ -170,7 +358,8 @@ impl ReorgCoordinator {
                 Ok(None)
             }
             ParentValidation::Mismatch { expected, got } => {
-                self.handle_mismatch(block_number, expected, got).await
+                self.handle_mismatch(block_number, expected, got, MismatchKind::ParentMismatch)
+                    .await
             }
         }
     }
@@ -211,23 +400,36 @@ impl ReorgCoordinator {
         }
     }
 
-    /// Common path for parent-hash mismatch: log, find fork point, return ReorgTask.
+    /// Common path for hash mismatch: log, find fork point, return ReorgTask.
     async fn handle_mismatch(
         &mut self,
         block_number: u64,
         expected: B256,
         got: B256,
+        kind: MismatchKind,
     ) -> anyhow::Result<Option<ReorgTask>> {
+        let Some((fork_point, canonical_blocks)) = self.find_fork_point().await? else {
+            warn!(
+                network = %self.network,
+                block_number,
+                %expected,
+                %got,
+                "{} hash mismatch from inconsistent RPC response - ignoring",
+                kind.as_str()
+            );
+            return Ok(None);
+        };
+
         warn!(
             network = %self.network,
             block_number,
             %expected,
             %got,
-            "Parent hash mismatch — reorg detected"
+            "{} hash mismatch — reorg detected",
+            kind.as_str()
         );
         metrics::record_reorg_detection_source(&self.network, "rpc");
 
-        let (fork_point, canonical_blocks) = self.find_fork_point().await?;
         let depth = block_number.saturating_sub(fork_point) + 1;
         metrics::record_reorg(&self.network, depth);
 
@@ -379,10 +581,11 @@ impl ReorgCoordinator {
     }
 
     /// Find the fork point by comparing window entries against canonical chain from RPC.
-    /// Returns `(fork_point, canonical_blocks)` where canonical_blocks are the
+    /// Returns `Some((fork_point, canonical_blocks))` where canonical_blocks are the
     /// `(block_number, block_hash, parent_hash)` tuples fetched from the RPC,
-    /// so callers can reuse them without a second fetch.
-    async fn find_fork_point(&self) -> anyhow::Result<(u64, Vec<(u64, B256, B256)>)> {
+    /// so callers can reuse them without a second fetch. Returns `None` when every
+    /// window entry matches the RPC, i.e. there is no fork.
+    async fn find_fork_point(&self) -> anyhow::Result<Option<(u64, Vec<(u64, B256, B256)>)>> {
         let block_numbers = self.window.block_numbers();
         anyhow::ensure!(!block_numbers.is_empty(), "Cannot find fork point: window is empty");
 
@@ -403,12 +606,11 @@ impl ReorgCoordinator {
         let canonical_blocks: Vec<(u64, B256, B256)> =
             blocks.iter().map(|b| (b.header.number, b.header.hash, b.header.parent_hash)).collect();
 
-        let fork_point = match self.window.find_fork_point(&canonical) {
-            Some(last_match) => last_match + 1,
-            None => block_numbers[0],
-        };
-
-        Ok((fork_point, canonical_blocks))
+        Ok(match self.window.find_fork_point(&canonical) {
+            Some(last_match) if Some(last_match) == self.window.latest_block() => None,
+            Some(last_match) => Some((last_match + 1, canonical_blocks)),
+            None => Some((block_numbers[0], canonical_blocks)),
+        })
     }
 
     /// Execute a reorg task through the coordinator, keeping internals encapsulated.
@@ -424,7 +626,9 @@ impl ReorgCoordinator {
         let result = match reorg_task
             .execute_with_rollback_plan(
                 &mut self.window,
+                #[cfg(feature = "postgres")]
                 ctx.postgres,
+                #[cfg(feature = "clickhouse")]
                 ctx.clickhouse,
                 self.provider.as_ref(),
                 &self.rollback_plan,
@@ -584,7 +788,12 @@ mod tests {
     }
 
     fn make_coordinator(window: BlockChainWindow) -> ReorgCoordinator {
-        let persistence = Arc::new(ReorgBlockHashPersistence::new(None, None));
+        let persistence = Arc::new(ReorgBlockHashPersistence::new(
+            #[cfg(feature = "postgres")]
+            None,
+            #[cfg(feature = "clickhouse")]
+            None,
+        ));
         ReorgCoordinator {
             network: "test".to_string(),
             window,
@@ -596,6 +805,7 @@ mod tests {
             rollback_writer_guard: None,
             streams_clients: vec![],
             blocks_since_flush: 0,
+            suspended_below: None,
         }
     }
 
@@ -629,8 +839,14 @@ mod tests {
         const NETWORK: &str = "writer-barrier-test";
         let mut coordinator = make_coordinator(BlockChainWindow::try_new(100).unwrap());
         coordinator.network = NETWORK.to_string();
-        let ctx =
-            ReorgContext { postgres: None, clickhouse: None, registry: None, trace_registry: None };
+        let ctx = ReorgContext {
+            #[cfg(feature = "postgres")]
+            postgres: None,
+            #[cfg(feature = "clickhouse")]
+            clickhouse: None,
+            registry: None,
+            trace_registry: None,
+        };
         let task = |network: &str| ReorgTask {
             network: network.to_string(),
             fork_point: 10,
@@ -712,6 +928,199 @@ mod tests {
         assert!(guard.window.get(12).is_some(), "block 12 should remain in the window");
     }
 
+    // ======================================================================
+    // Endpoint-switch suspension of reorg hash validation
+    //
+    // Failing over near the tip can hand the window different-but-canonical
+    // hashes from a lagging replacement endpoint. These tests lock in the
+    // mitigation: no rollback while suspended, full window revalidation on
+    // resume, and real reorgs still detected (both below the watermark via
+    // the revalidation and above it via reorg hash validation).
+    // ======================================================================
+
+    use crate::provider::mock::MockChainProvider;
+    use alloy::network::AnyRpcBlock;
+
+    fn make_canonical_block(number: u64, block_hash: B256, parent_hash: B256) -> AnyRpcBlock {
+        use alloy::network::{AnyHeader, AnyRpcHeader};
+        use alloy::rpc::types::{Block, BlockTransactions};
+        AnyRpcBlock::new(
+            Block::new(
+                AnyRpcHeader::from_sealed(
+                    AnyHeader { number, parent_hash, ..Default::default() }.seal(block_hash),
+                ),
+                BlockTransactions::Full(vec![]),
+            )
+            .into(),
+        )
+    }
+
+    fn make_coordinator_with_provider(
+        window: BlockChainWindow,
+        provider: Arc<dyn ChainProvider>,
+    ) -> ReorgCoordinator {
+        let persistence = Arc::new(ReorgBlockHashPersistence::new(None, None));
+        ReorgCoordinator {
+            network: "test".to_string(),
+            window,
+            persistence,
+            provider: Some(provider),
+            event_tables: vec![],
+            derived_tables: vec![],
+            rollback_plan: Default::default(),
+            rollback_writer_guard: None,
+            streams_clients: vec![],
+            blocks_since_flush: 0,
+            suspended_below: None,
+        }
+    }
+
+    fn window_100_to(latest: u64) -> BlockChainWindow {
+        let mut window = BlockChainWindow::try_new(1000).unwrap();
+        for n in 100..=latest {
+            window.insert(n, hash(n as u8), hash(n as u8 - 1));
+        }
+        window
+    }
+
+    #[tokio::test]
+    async fn test_switch_suspension_ignores_lagging_endpoint_tips() {
+        // Window validated up to 110 on the old endpoint. After the switch
+        // the new (lagging) endpoint reports tips at/below the watermark
+        // whose hashes differ from the window - different-but-canonical is
+        // indistinguishable from a fork at this point, so NOTHING may roll
+        // back.
+        let provider: Arc<dyn ChainProvider> = Arc::new(MockChainProvider::new(1));
+        let mut coordinator = make_coordinator_with_provider(window_100_to(110), provider);
+
+        coordinator.suspend_for_endpoint_switch();
+
+        // Block 108 from the lagging endpoint: parent hash does NOT match
+        // the window's block 107 - pre-mitigation this was a "reorg".
+        let result = coordinator.on_new_block(108, hash(208), hash(207)).await.unwrap();
+        assert!(result.is_none(), "no rollback may be triggered while suspended");
+        assert_eq!(
+            coordinator.window.get(108),
+            Some(&(hash(108), hash(107))),
+            "the validated window must stay untouched while suspended"
+        );
+
+        // Still suspended for further lagging tips, including the watermark itself.
+        let result = coordinator.on_new_block(110, hash(210), hash(209)).await.unwrap();
+        assert!(result.is_none());
+        assert_eq!(coordinator.window.get(110), Some(&(hash(110), hash(109))));
+    }
+
+    #[tokio::test]
+    async fn test_switch_resume_revalidates_and_continues_when_canonical_matches() {
+        // The new endpoint catches up and agrees with every window hash:
+        // validation resumes with no rollback and the new tip is inserted.
+        let canonical: Vec<AnyRpcBlock> = (100..=106)
+            .map(|n| make_canonical_block(n, hash(n as u8), hash(n as u8 - 1)))
+            .collect();
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+        let mut coordinator = make_coordinator_with_provider(window_100_to(105), provider);
+
+        coordinator.suspend_for_endpoint_switch();
+
+        // Lagging tip first - ignored.
+        assert!(coordinator.on_new_block(104, hash(204), hash(203)).await.unwrap().is_none());
+
+        // Tip passes the watermark: window revalidates against the new
+        // endpoint (all hashes match) and normal validation resumes.
+        let result = coordinator.on_new_block(106, hash(106), hash(105)).await.unwrap();
+        assert!(result.is_none(), "matching canonical view must not produce a rollback");
+        assert_eq!(coordinator.window.get(106), Some(&(hash(106), hash(105))));
+        assert!(coordinator.suspended_below.is_none(), "suspension must be lifted");
+    }
+
+    #[tokio::test]
+    async fn test_real_reorg_above_watermark_detected_after_window_rebuild() {
+        // After a clean resume, a REAL reorg on the new endpoint (parent-hash
+        // mismatch above the validated watermark) must still be detected.
+        // The RPC's chain after the reorg: 100..=105 unchanged, 106 replaced by 106' (hash(230)).
+        let mut canonical: Vec<AnyRpcBlock> = (100..=105)
+            .map(|n| make_canonical_block(n, hash(n as u8), hash(n as u8 - 1)))
+            .collect();
+        // 106'
+        canonical.push(make_canonical_block(106, hash(230), hash(105)));
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+        let mut coordinator = make_coordinator_with_provider(window_100_to(105), provider);
+
+        coordinator.suspend_for_endpoint_switch();
+        // We saw the original 106 before it was reorged out.
+        let result = coordinator.on_new_block(106, hash(106), hash(105)).await.unwrap();
+        assert!(result.is_none(), "clean resume first");
+
+        // 107' whose parent (106') does not match the stored 106 → fork at 106.
+        let result = coordinator.on_new_block(107, hash(231), hash(230)).await.unwrap();
+        let task = result.expect("a real reorg above the watermark must still be detected");
+        assert_eq!(task.fork_point, 106, "window matches canonical through 105");
+        assert_eq!(task.detection_point, 107);
+    }
+
+    #[tokio::test]
+    async fn test_switch_resume_detects_real_reorg_below_watermark() {
+        // The blocks we validated (and indexed) from the old endpoint were
+        // orphaned: once the new endpoint passes the watermark and disagrees
+        // about hashes at/below it, that is a REAL reorg and must roll back
+        // from the first divergent block.
+        let canonical: Vec<AnyRpcBlock> = (100..=105)
+            .map(|n| {
+                if n < 103 {
+                    make_canonical_block(n, hash(n as u8), hash(n as u8 - 1))
+                } else {
+                    // Canonical chain diverges at 103.
+                    let parent = if n == 103 { hash(102) } else { hash(n as u8 - 1 + 100) };
+                    make_canonical_block(n, hash(n as u8 + 100), parent)
+                }
+            })
+            .collect();
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+        let mut coordinator = make_coordinator_with_provider(window_100_to(105), provider);
+
+        coordinator.suspend_for_endpoint_switch();
+
+        let result = coordinator.on_new_block(106, hash(206), hash(205)).await.unwrap();
+        let task = result.expect("divergence below the watermark is a real reorg");
+        assert_eq!(task.fork_point, 103, "rollback must start at the first divergent block");
+        assert_eq!(task.detection_point, 105, "detected at the suspension watermark");
+        assert_eq!(task.canonical_blocks.len(), 6, "canonical blocks reused from the refetch");
+    }
+
+    #[tokio::test]
+    async fn test_suspend_with_empty_window_is_a_noop() {
+        let provider: Arc<dyn ChainProvider> = Arc::new(MockChainProvider::new(1));
+        let mut coordinator =
+            make_coordinator_with_provider(BlockChainWindow::try_new(1000).unwrap(), provider);
+
+        coordinator.suspend_for_endpoint_switch();
+        assert!(coordinator.suspended_below.is_none(), "nothing validated - nothing to protect");
+
+        // Normal processing continues untouched.
+        let result = coordinator.on_new_block(100, hash(1), hash(0)).await.unwrap();
+        assert!(result.is_none());
+        assert!(coordinator.window.get(100).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_switch_resume_rebuilds_window_when_refetch_impossible() {
+        // No provider to revalidate against: rebuild from scratch rather
+        // than risk a spurious rollback (honest trade-off: shallow reorgs
+        // at/below the watermark go undetected).
+        let window = window_100_to(105);
+        let mut coordinator = make_coordinator(window);
+        coordinator.suspended_below = Some(105);
+
+        let result = coordinator.on_new_block(106, hash(106), hash(105)).await.unwrap();
+        assert!(result.is_none(), "no rollback without evidence");
+        assert_eq!(coordinator.window.get(106), Some(&(hash(106), hash(105))));
+        assert!(coordinator.window.get(105).is_none(), "old window rebuilt from scratch");
+    }
+
     #[tokio::test]
     async fn test_on_new_block_reorg_detected() {
         // Build a window with blocks 10, 11, 12
@@ -762,7 +1171,9 @@ mod tests {
         }));
 
         let ctx = ReorgContext {
+            #[cfg(feature = "postgres")]
             postgres: None,
+            #[cfg(feature = "clickhouse")]
             clickhouse: None,
             registry: Some(&registry),
             trace_registry: None,
@@ -806,7 +1217,9 @@ mod tests {
         }));
 
         let ctx = ReorgContext {
+            #[cfg(feature = "postgres")]
             postgres: None,
+            #[cfg(feature = "clickhouse")]
             clickhouse: None,
             registry: None,
             trace_registry: Some(&trace_registry),
@@ -857,7 +1270,12 @@ mod tests {
     #[test]
     fn test_derived_tables_propagate_to_tasks() {
         let window = make_window_with_blocks(&[(10, 10, 9), (11, 11, 10), (12, 12, 11)]);
-        let persistence = Arc::new(ReorgBlockHashPersistence::new(None, None));
+        let persistence = Arc::new(ReorgBlockHashPersistence::new(
+            #[cfg(feature = "postgres")]
+            None,
+            #[cfg(feature = "clickhouse")]
+            None,
+        ));
         let coordinator = ReorgCoordinator {
             network: "test".to_string(),
             window,
@@ -882,6 +1300,7 @@ mod tests {
             rollback_writer_guard: None,
             streams_clients: vec![],
             blocks_since_flush: 0,
+            suspended_below: None,
         };
 
         // on_exex_reorg creates a task — verify derived_tables are included
@@ -896,7 +1315,12 @@ mod tests {
     #[test]
     fn test_derived_tables_propagate_to_removed_logs_task() {
         let window = make_window_with_blocks(&[(10, 10, 9), (11, 11, 10)]);
-        let persistence = Arc::new(ReorgBlockHashPersistence::new(None, None));
+        let persistence = Arc::new(ReorgBlockHashPersistence::new(
+            #[cfg(feature = "postgres")]
+            None,
+            #[cfg(feature = "clickhouse")]
+            None,
+        ));
         let coordinator = ReorgCoordinator {
             network: "test".to_string(),
             window,
@@ -913,6 +1337,7 @@ mod tests {
             rollback_writer_guard: None,
             streams_clients: vec![],
             blocks_since_flush: 0,
+            suspended_below: None,
         };
 
         let task = coordinator.try_create_reorg_task_for_block_range(10, 11).unwrap();
@@ -923,7 +1348,12 @@ mod tests {
     #[test]
     fn test_on_exex_reorg() {
         let window = BlockChainWindow::try_new(100).unwrap();
-        let persistence = Arc::new(ReorgBlockHashPersistence::new(None, None));
+        let persistence = Arc::new(ReorgBlockHashPersistence::new(
+            #[cfg(feature = "postgres")]
+            None,
+            #[cfg(feature = "clickhouse")]
+            None,
+        ));
         let coordinator = ReorgCoordinator {
             network: "test".to_string(),
             window,
@@ -943,6 +1373,7 @@ mod tests {
             rollback_writer_guard: None,
             streams_clients: vec![],
             blocks_since_flush: 0,
+            suspended_below: None,
         };
 
         let task = coordinator.on_exex_reorg(101, 110).unwrap();
@@ -950,6 +1381,123 @@ mod tests {
         assert_eq!(task.fork_point, 101);
         assert_eq!(task.detection_point, 110);
         assert_eq!(task.event_tables.len(), 1);
+    }
+
+    // ======================================================================
+    // Same-height head replacement
+    //
+    // A head at a height already in the window is replaced by a sibling with
+    // the same parent. Parent-hash validation alone cannot see this, so the
+    // stored hash at that height must be compared too.
+    // ======================================================================
+
+    #[tokio::test]
+    async fn test_same_height_different_hash_is_detected_as_reorg() {
+        // A later poll reports a different hash at a height the window already
+        // holds, with the same parent: a 1-block sibling reorg where 12 = A is
+        // replaced by 12 = B, both children of 11. `validate_parent` only checks
+        // block 11, so before the fix this passed as Valid and `window.insert`
+        // silently overwrote A with B, keeping A's rows in the database.
+        //
+        // The provider's canonical chain is 10, 11, 12 = B (hash(12)).
+        let canonical: Vec<AnyRpcBlock> =
+            (10..=12).map(|n| make_canonical_block(n, hash(n as u8), hash(n as u8 - 1))).collect();
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+
+        let window = make_window_with_blocks(&[(10, 10, 9), (11, 11, 10)]);
+        let mut coordinator = make_coordinator_with_provider(window, provider);
+
+        // Two sibling heads at height 12, both children of 11: A was seen first,
+        // B is the canonical one the provider now returns.
+        let head_a = hash(13);
+        let head_b = hash(12);
+
+        // First poll sees head 12 = A; its parent matches 11, so it is clean.
+        let first = coordinator.on_new_block(12, head_a, hash(11)).await.unwrap();
+        assert!(first.is_none(), "first insert should be clean");
+        assert!(coordinator.window.get(12).is_some(), "block 12 should be in window");
+
+        // Second poll at the SAME height and parent, but a different head (B).
+        // It must not be an idempotent overwrite: a reorg is reported, the fork
+        // point is 12 (11 still matches canonical), and A is not overwritten
+        // before the rollback runs.
+        let second = coordinator.on_new_block(12, head_b, hash(11)).await.unwrap();
+        let task = second.expect("a replaced head must be detected");
+        assert_eq!(task.fork_point, 12, "window matches canonical through 11");
+        assert_eq!(task.detection_point, 12);
+        assert_eq!(coordinator.window.get(12), Some(&(head_a, hash(11))));
+    }
+
+    #[tokio::test]
+    async fn test_replaced_head_finds_deeper_fork_point() {
+        // A replaced head is not always a one-block reorg. The window holds
+        // 10, 11, 12, and the chain then replaces both 11 and 12 (11' and 12').
+        // The poll for 12' hits the head-replaced check first, and the fork
+        // point must still come from comparing the window with the chain: 11,
+        // not the polled height 12.
+        let new_11 = hash(21);
+        let new_12 = hash(22);
+        let canonical: Vec<AnyRpcBlock> = vec![
+            make_canonical_block(10, hash(10), hash(9)),
+            make_canonical_block(11, new_11, hash(10)),
+            make_canonical_block(12, new_12, new_11),
+        ];
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+
+        let window = make_window_with_blocks(&[(10, 10, 9), (11, 11, 10), (12, 12, 11)]);
+        let mut coordinator = make_coordinator_with_provider(window, provider);
+
+        let result = coordinator.on_new_block(12, new_12, new_11).await.unwrap();
+        let task = result.expect("a deep reorg (2 blocks) must be detected");
+        assert_eq!(task.fork_point, 11, "only 10 still matches canonical");
+        assert_eq!(task.detection_point, 12);
+        assert_eq!(coordinator.window.get(12), Some(&(hash(12), hash(11))));
+    }
+
+    #[tokio::test]
+    async fn test_inconsistent_rpc_head_is_not_a_reorg() {
+        // Memory and the RPC agree on blocks 10, 11, 12.
+        let canonical: Vec<AnyRpcBlock> =
+            (10..=12).map(|n| make_canonical_block(n, hash(n as u8), hash(n as u8 - 1))).collect();
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+        let window = make_window_with_blocks(&[(10, 10, 9), (11, 11, 10), (12, 12, 11)]);
+        let mut coordinator = make_coordinator_with_provider(window, provider);
+
+        // But one call to the RPC somehow returns a different hash for block 12.
+        let result = coordinator.on_new_block(12, hash(13), hash(11)).await.unwrap();
+        // We don't treat this as an reorg.
+        assert!(
+            result.is_none(),
+            "got a reorg task: {:?}",
+            result.map(|t| (t.fork_point, t.detection_point))
+        );
+        assert_eq!(coordinator.window.get(12), Some(&(hash(12), hash(11))));
+    }
+
+    #[tokio::test]
+    async fn test_inconsistent_rpc_parent_is_not_a_reorg() {
+        // Memory and the RPC agree on blocks 10, 11, 12.
+        let canonical: Vec<AnyRpcBlock> =
+            (10..=12).map(|n| make_canonical_block(n, hash(n as u8), hash(n as u8 - 1))).collect();
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+        let window = make_window_with_blocks(&[(10, 10, 9), (11, 11, 10), (12, 12, 11)]);
+        let mut coordinator = make_coordinator_with_provider(window, provider);
+
+        // But one call to the RPC returns block 13 with a parent that isn't 12.
+        // That looks like 12 was replaced (a reorg), but re-fetching the window
+        // shows 12 unchanged, so the poll was just inconsistent.
+        let result = coordinator.on_new_block(13, hash(13), hash(99)).await.unwrap();
+        // We don't treat this as a reorg, and 13 isn't stored.
+        assert!(
+            result.is_none(),
+            "got a reorg task: {:?}",
+            result.map(|t| (t.fork_point, t.detection_point))
+        );
+        assert_eq!(coordinator.window.get(13), None);
     }
 
     // ======================================================================
@@ -965,7 +1513,12 @@ mod tests {
         window: BlockChainWindow,
         streams_clients: Vec<Arc<Option<StreamsClients>>>,
     ) -> ReorgCoordinator {
-        let persistence = Arc::new(ReorgBlockHashPersistence::new(None, None));
+        let persistence = Arc::new(ReorgBlockHashPersistence::new(
+            #[cfg(feature = "postgres")]
+            None,
+            #[cfg(feature = "clickhouse")]
+            None,
+        ));
         ReorgCoordinator {
             network: "ethereum".to_string(),
             window,
@@ -977,6 +1530,7 @@ mod tests {
             rollback_writer_guard: None,
             streams_clients,
             blocks_since_flush: 0,
+            suspended_below: None,
         }
     }
 
@@ -994,8 +1548,14 @@ mod tests {
         let mut coordinator = make_coordinator_with_streams(window, streams.clone());
 
         let task = coordinator.on_exex_reorg(101, 110).unwrap();
-        let ctx =
-            ReorgContext { postgres: None, clickhouse: None, registry: None, trace_registry: None };
+        let ctx = ReorgContext {
+            #[cfg(feature = "postgres")]
+            postgres: None,
+            #[cfg(feature = "clickhouse")]
+            clickhouse: None,
+            registry: None,
+            trace_registry: None,
+        };
         coordinator.handle_reorg(task, &ctx).await.unwrap();
 
         let remaining =
@@ -1054,8 +1614,14 @@ mod tests {
         assert_eq!(task.fork_point, 101);
         assert_eq!(task.detection_point, 110);
 
-        let ctx =
-            ReorgContext { postgres: None, clickhouse: None, registry: None, trace_registry: None };
+        let ctx = ReorgContext {
+            #[cfg(feature = "postgres")]
+            postgres: None,
+            #[cfg(feature = "clickhouse")]
+            clickhouse: None,
+            registry: None,
+            trace_registry: None,
+        };
         coordinator.handle_reorg(task, &ctx).await.unwrap();
 
         let remaining =
@@ -1078,8 +1644,14 @@ mod tests {
         );
 
         let task = coordinator.on_exex_reorg(100, 100).unwrap();
-        let ctx =
-            ReorgContext { postgres: None, clickhouse: None, registry: None, trace_registry: None };
+        let ctx = ReorgContext {
+            #[cfg(feature = "postgres")]
+            postgres: None,
+            #[cfg(feature = "clickhouse")]
+            clickhouse: None,
+            registry: None,
+            trace_registry: None,
+        };
         coordinator.handle_reorg(task, &ctx).await.unwrap();
 
         let remaining =
@@ -1104,8 +1676,14 @@ mod tests {
         );
 
         let task = coordinator.on_exex_reorg(101, 102).unwrap();
-        let ctx =
-            ReorgContext { postgres: None, clickhouse: None, registry: None, trace_registry: None };
+        let ctx = ReorgContext {
+            #[cfg(feature = "postgres")]
+            postgres: None,
+            #[cfg(feature = "clickhouse")]
+            clickhouse: None,
+            registry: None,
+            trace_registry: None,
+        };
         coordinator.handle_reorg(task, &ctx).await.unwrap();
 
         for s in &streams {

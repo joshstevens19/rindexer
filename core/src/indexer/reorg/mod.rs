@@ -3,29 +3,31 @@ pub mod persistence;
 pub mod task;
 pub mod window;
 
+#[cfg(feature = "clickhouse")]
+use crate::database::clickhouse::client::ClickhouseClient;
+#[cfg(feature = "postgres")]
+use crate::database::postgres::client::PostgresClient;
+use crate::{
+    event::callback_registry::{EventCallbackRegistry, TraceCallbackRegistry},
+    indexer::fetch_logs::ReorgInfo,
+    metrics::indexing as metrics,
+    notifications::ChainStateNotification,
+};
 use alloy::primitives::{B256, U64};
 use anyhow::Context;
+pub use coordinator::ReorgCoordinator;
+pub use persistence::ReorgBlockHashPersistence;
 use serde::Serialize;
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex as StdMutex},
 };
-use tokio::sync::RwLock;
-use tracing::{debug, warn};
-
-use crate::database::clickhouse::client::ClickhouseClient;
-use crate::database::postgres::client::PostgresClient;
-use crate::event::callback_registry::{EventCallbackRegistry, TraceCallbackRegistry};
-use crate::indexer::fetch_logs::ReorgInfo;
-use crate::metrics::indexing as metrics;
-use crate::notifications::ChainStateNotification;
-
-pub use coordinator::ReorgCoordinator;
-pub use persistence::ReorgBlockHashPersistence;
 pub use task::{
     AffectedTable, DerivedColumnJournal, DerivedColumnRollback, DerivedTableInfo,
     DerivedTableRollbackOp, DerivedTableRollbackPlan, EventTableInfo,
 };
+use tokio::sync::RwLock;
+use tracing::{debug, warn};
 pub use window::BlockChainWindow;
 
 static EVENT_WRITER_BARRIERS: LazyLock<StdMutex<HashMap<String, Arc<RwLock<()>>>>> =
@@ -94,7 +96,9 @@ pub fn validate_sql_value(value: &str, kind: &str) -> anyhow::Result<()> {
 /// `ReorgCoordinator` itself so a single detection covers every pipeline on
 /// the network.
 pub struct ReorgContext<'a> {
+    #[cfg(feature = "postgres")]
     pub postgres: Option<&'a PostgresClient>,
+    #[cfg(feature = "clickhouse")]
     pub clickhouse: Option<&'a Arc<ClickhouseClient>>,
     pub registry: Option<&'a EventCallbackRegistry>,
     pub trace_registry: Option<&'a TraceCallbackRegistry>,
@@ -272,6 +276,9 @@ pub fn reorg_safe_distance_for_chain(chain_id: u64) -> u64 {
         43114 => 12,
         // Gnosis Chain (xDai) — POSDAO/AuRa consensus
         100 => 24,
+        // HyperEVM mainnet / testnet — secured by HyperBFT (HotStuff-based), one-block finality;
+        // ~1s small blocks, so 24 also leaves headroom for lagging RPC endpoints
+        999 | 998 => 24,
         // All other chains — conservative default
         _ => 64,
     }
@@ -331,7 +338,9 @@ mod tests {
         assert_eq!(reorg_safe_distance_for_chain(56), 24); // BNB
         assert_eq!(reorg_safe_distance_for_chain(43114), 12); // Avalanche
         assert_eq!(reorg_safe_distance_for_chain(100), 24); // Gnosis
-        assert_eq!(reorg_safe_distance_for_chain(999), 64); // Unknown chain
+        assert_eq!(reorg_safe_distance_for_chain(999), 24); // HyperEVM
+        assert_eq!(reorg_safe_distance_for_chain(998), 24); // HyperEVM testnet
+        assert_eq!(reorg_safe_distance_for_chain(123_456), 64); // Unknown chain
     }
 
     // ======================================================================
@@ -382,7 +391,7 @@ mod tests {
         let rsd = ReorgSafeDistance::Enabled(true);
         assert_eq!(rsd.resolve(137), Some(200)); // Polygon default
         assert_eq!(rsd.resolve(1), Some(20)); // Ethereum default
-        assert_eq!(rsd.resolve(999), Some(64)); // Unknown chain fallback
+        assert_eq!(rsd.resolve(123_456), Some(64)); // Unknown chain fallback
     }
 
     #[test]

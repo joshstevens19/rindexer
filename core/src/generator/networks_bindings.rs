@@ -1,5 +1,7 @@
 use super::GENERATED_FILE_HEADER;
-use crate::{manifest::network::Network, types::code::Code};
+use crate::{
+    indexer::tip_logs::SharedTipLogsSettings, manifest::network::Network, types::code::Code,
+};
 
 fn network_provider_name(network: &Network) -> String {
     network_provider_name_from_name(&network.name)
@@ -46,15 +48,23 @@ fn generate_reth_init_fn(network: &Network) -> Code {
     }
 }
 
-fn get_network_url(network: &Network) -> String {
+fn get_network_urls(network: &Network) -> Vec<String> {
     #[cfg(feature = "reth")]
     if network.is_reth_enabled() {
-        network.get_reth_ipc_path().unwrap()
-    } else {
-        network.rpc.clone()
+        return vec![network.get_reth_ipc_path().unwrap()];
     }
-    #[cfg(not(feature = "reth"))]
-    network.rpc.clone()
+    network.rpc.all().to_vec()
+}
+
+/// Expression resolving the configured rpc urls at runtime: each entry reads
+/// the env var of that name when set, falling back to the literal value.
+fn network_urls_expression(network: &Network) -> String {
+    let url_expressions = get_network_urls(network)
+        .iter()
+        .map(|url| format!(r#"public_read_env_value("{url}").unwrap_or("{url}".to_string())"#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("&[{url_expressions}]")
 }
 
 fn generate_network_lazy_provider_code(network: &Network) -> Code {
@@ -63,7 +73,7 @@ fn generate_network_lazy_provider_code(network: &Network) -> Code {
         {network_name}
             .get_or_init(|| async {{
                 {reth_init_fn}
-                {client_fn}(&public_read_env_value("{network_url}").unwrap_or("{network_url}".to_string()), {chain_id}, {compute_units_per_second}, {max_block_range}, {block_poll_frq} {placeholder_headers}, {get_logs_settings}, {chain_state_notification})
+                {client_fn}("{raw_network_name}", {network_urls}, {chain_id}, {compute_units_per_second}, {max_block_range}, {block_poll_frq} {placeholder_headers}, {get_logs_settings}, {chain_state_notification}, {shared_tip_logs})
                 .await
                 .expect("Error creating provider")
             }})
@@ -71,7 +81,8 @@ fn generate_network_lazy_provider_code(network: &Network) -> Code {
             .clone()
         "#,
         network_name = network_provider_name(network),
-        network_url = get_network_url(network),
+        raw_network_name = network.name,
+        network_urls = network_urls_expression(network),
         chain_id = network.chain_id,
         compute_units_per_second =
             if let Some(compute_units_per_second) = network.compute_units_per_second {
@@ -94,11 +105,18 @@ fn generate_network_lazy_provider_code(network: &Network) -> Code {
         } else {
             "None".to_string()
         },
-        client_fn =
-            if network.rpc.contains("shadow") { "create_shadow_client" } else { "create_client" },
+        client_fn = if network.rpc.primary().contains("shadow") {
+            "create_shadow_client"
+        } else {
+            "create_client_with_shared_tip_logs"
+        },
         placeholder_headers =
-            if network.rpc.contains("shadow") { "" } else { ", HeaderMap::new()" },
+            if network.rpc.primary().contains("shadow") { "" } else { ", HeaderMap::new()" },
         chain_state_notification = "chain_state_notification",
+        shared_tip_logs = match SharedTipLogsSettings::resolve(network) {
+            Some(settings) => format!("Some({settings:?})"),
+            None => "None".to_string(),
+        },
         reth_init_fn = generate_reth_init_fn(network),
     ))
 }
@@ -139,6 +157,32 @@ fn generate_network_hypersync_provider_code(network: &Network) -> Code {
         return Code::blank();
     };
 
+    // Only set fields are emitted, over `..Default::default()`, so generated code keeps
+    // compiling when `HypersyncConfig` grows a field.
+    let mut fields = vec![
+        format!("url: {},", env_or_literal_expr(&hypersync.url)),
+        format!("api_token: {},", env_or_literal_expr(&hypersync.api_token)),
+    ];
+    if let Some(max_block_range) = hypersync.max_block_range {
+        fields.push(format!("max_block_range: Some(U64::from({max_block_range})),"));
+    }
+    if let Some(stream_concurrency) = hypersync.stream_concurrency {
+        fields.push(format!("stream_concurrency: Some({stream_concurrency}),"));
+    }
+    if let Some(batch_size) = hypersync.batch_size {
+        fields.push(format!("batch_size: Some({batch_size}),"));
+    }
+    if let Some(max_batch_size) = hypersync.max_batch_size {
+        fields.push(format!("max_batch_size: Some({max_batch_size}),"));
+    }
+    if let Some(response_bytes_target) = hypersync.response_bytes_target {
+        fields.push(format!("response_bytes_target: Some({response_bytes_target}),"));
+    }
+    if let Some(r#for) = hypersync.r#for {
+        fields.push(format!("r#for: Some(HypersyncFor::{for:?}),"));
+    }
+    let fields = fields.join("\n                            ");
+
     Code::new(format!(
         r#"
             static {provider_name}_HYPERSYNC: OnceCell<Arc<dyn ChainProvider>> = OnceCell::const_new();
@@ -147,13 +191,8 @@ fn generate_network_hypersync_provider_code(network: &Network) -> Code {
                 {provider_name}_HYPERSYNC
                     .get_or_init(|| async {{
                         let hypersync_config = HypersyncConfig {{
-                            url: {url},
-                            api_token: {api_token},
-                            max_block_range: {hypersync_max_block_range},
-                            stream_concurrency: {stream_concurrency},
-                            batch_size: {batch_size},
-                            max_batch_size: {max_batch_size},
-                            response_bytes_target: {response_bytes_target},
+                            {fields}
+                            ..Default::default()
                         }};
                         let rpc_provider = {fn_name}_cache().await;
                         create_hypersync_provider(&hypersync_config, "{network_name}", {chain_id}, {network_max_block_range}, rpc_provider)
@@ -169,34 +208,6 @@ fn generate_network_hypersync_provider_code(network: &Network) -> Code {
         fn_name = network_provider_fn_name(network),
         network_name = network.name,
         chain_id = network.chain_id,
-        url = env_or_literal_expr(&hypersync.url),
-        api_token = env_or_literal_expr(&hypersync.api_token),
-        hypersync_max_block_range = if let Some(max_block_range) = hypersync.max_block_range {
-            format!("Some(U64::from({max_block_range}))")
-        } else {
-            "None".to_string()
-        },
-        stream_concurrency = if let Some(stream_concurrency) = hypersync.stream_concurrency {
-            format!("Some({stream_concurrency})")
-        } else {
-            "None".to_string()
-        },
-        batch_size = if let Some(batch_size) = hypersync.batch_size {
-            format!("Some({batch_size})")
-        } else {
-            "None".to_string()
-        },
-        max_batch_size = if let Some(max_batch_size) = hypersync.max_batch_size {
-            format!("Some({max_batch_size})")
-        } else {
-            "None".to_string()
-        },
-        response_bytes_target = if let Some(response_bytes_target) = hypersync.response_bytes_target
-        {
-            format!("Some({response_bytes_target})")
-        } else {
-            "None".to_string()
-        },
         network_max_block_range = if let Some(max_block_range) = network.max_block_range {
             format!("Some(U64::from({max_block_range}))")
         } else {
@@ -252,9 +263,10 @@ pub fn generate_networks_code(networks: &[Network]) -> Code {
     use rindexer::{
         lazy_static,
         manifest::network::{AddressFiltering, BlockPollFrequency},
-        provider::{ChainProvider, RindexerProvider, create_client, JsonRpcCachedProvider, RetryClientError},
+        provider::{ChainProvider, RindexerProvider, create_client_with_shared_tip_logs, JsonRpcCachedProvider, RetryClientError},
         notifications::ChainStateNotification,
-        public_read_env_value
+        public_read_env_value,
+        SharedTipLogsSettings
     };
     use std::sync::Arc;
     use tokio::sync::OnceCell;
@@ -262,20 +274,22 @@ pub fn generate_networks_code(networks: &[Network]) -> Code {
 
     #[allow(dead_code)]
     async fn create_shadow_client(
-        rpc_url: &str,
+        network: &str,
+        rpc_urls: &[String],
         chain_id: u64,
         compute_units_per_second: Option<u64>,
         block_poll_frequency: Option<BlockPollFrequency>,
         max_block_range: Option<U64>,
         address_filtering: Option<AddressFiltering>,
         chain_state_notification: Option<Sender<ChainStateNotification>>,
+        shared_tip_logs: Option<SharedTipLogsSettings>,
     ) -> Result<Arc<JsonRpcCachedProvider>, RetryClientError> {
         let mut header = HeaderMap::new();
         header.insert(
             "X-SHADOW-API-KEY",
             public_read_env_value("RINDEXER_PHANTOM_API_KEY").unwrap().parse().unwrap(),
         );
-        create_client(rpc_url, chain_id, compute_units_per_second, max_block_range, block_poll_frequency, header, address_filtering, chain_state_notification).await
+        create_client_with_shared_tip_logs(network, rpc_urls, chain_id, compute_units_per_second, max_block_range, block_poll_frequency, header, address_filtering, chain_state_notification, shared_tip_logs).await
     }
         "#
         .to_string(),
@@ -293,7 +307,7 @@ pub fn generate_networks_code(networks: &[Network]) -> Code {
     if networks.iter().any(|network| network.hypersync.is_some()) {
         output.push_str(&Code::new(
             r#"
-    use rindexer::{hypersync::create_hypersync_provider, manifest::network::HypersyncConfig};
+    use rindexer::{hypersync::create_hypersync_provider, manifest::network::{HypersyncConfig, HypersyncFor}};
         "#
             .to_string(),
         ));
@@ -317,7 +331,7 @@ mod tests {
         Network {
             name: name.to_string(),
             chain_id,
-            rpc: format!("https://{name}.example.com"),
+            rpc: format!("https://{name}.example.com").into(),
             block_poll_frequency: None,
             compute_units_per_second: None,
             max_block_range: None,
@@ -327,6 +341,7 @@ mod tests {
             reth: None,
             reorg_handling: None,
             hypersync: None,
+            shared_tip_logs: None,
         }
     }
 
@@ -389,6 +404,10 @@ mod tests {
         assert!(code.contains("create_hypersync_provider(&hypersync_config, \"ethereum\", 1,"));
         assert!(code
             .contains(r#"Some(public_read_env_value("HYPERSYNC_API_TOKEN").unwrap_or("HYPERSYNC_API_TOKEN".to_string()))"#));
+        // unset knobs are left to `..Default::default()` so older generated code keeps
+        // compiling when the config grows
+        assert!(code.contains("..Default::default()"));
+        assert!(!code.contains("max_block_range: None"));
 
         // non-hypersync networks are unaffected
         assert!(code.contains("get_base_provider_cache()"));
@@ -408,7 +427,7 @@ mod tests {
     fn generated_hypersync_provider_full_output() {
         use alloy::primitives::U64;
 
-        use crate::manifest::network::HypersyncConfig;
+        use crate::manifest::network::{HypersyncConfig, HypersyncFor};
 
         let mut network = test_network("ethereum", 1);
         network.max_block_range = Some(U64::from(5000));
@@ -420,6 +439,7 @@ mod tests {
             batch_size: Some(1000),
             max_batch_size: Some(100000),
             response_bytes_target: Some(400000),
+            r#for: Some(HypersyncFor::Realtime),
         });
 
         let code = generate_network_hypersync_provider_code(&network).to_string();
@@ -438,6 +458,8 @@ mod tests {
                             batch_size: Some(1000),
                             max_batch_size: Some(100000),
                             response_bytes_target: Some(400000),
+                            r#for: Some(HypersyncFor::Realtime),
+                            ..Default::default()
                         };
                         let rpc_provider = get_ethereum_provider_cache().await;
                         create_hypersync_provider(&hypersync_config, "ethereum", 1, Some(U64::from(5000)), rpc_provider)
@@ -451,6 +473,31 @@ mod tests {
         "#;
 
         assert_eq!(normalized(&code), normalized(expected));
+    }
+
+    #[test]
+    fn generated_networks_pass_shared_tip_logs_settings() {
+        use crate::manifest::network::SharedTipLogsConfig;
+
+        let mut disabled = test_network("base", 8453);
+        disabled.shared_tip_logs =
+            Some(SharedTipLogsConfig { enabled: false, ..SharedTipLogsConfig::default() });
+        let code = generate_networks_code(&[test_network("ethereum", 1), disabled]).to_string();
+
+        assert!(
+            code.contains("shared_tip_logs: Option<SharedTipLogsSettings>,"),
+            "the shadow client takes the settings, which keeps the import used:\n{code}"
+        );
+        assert!(
+            code.contains(
+                "chain_state_notification, Some(SharedTipLogsSettings { empty_retry_deadline_ms: 7000, cache_blocks: 32, bloom_trusted: true }))"
+            ),
+            "an enabled network renders its resolved settings:\n{code}"
+        );
+        assert!(
+            code.contains("chain_state_notification, None)"),
+            "a disabled network renders None:\n{code}"
+        );
     }
 
     #[test]

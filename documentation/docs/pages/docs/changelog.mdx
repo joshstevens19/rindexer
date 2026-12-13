@@ -6,6 +6,11 @@
 ### Bug fixes
 -------------------------------------------------
 - fix: custom-table operations that reference `$rindexer_block_timestamp` now hydrate missing log timestamps before any sink writes, leave progress unadvanced after a terminal resolution miss so the range can be retried safely, and never serialize a missing value as `NULL` or zero.
+- fix: chat `template_inline` placeholders now insert string values as they are — a `"` in an event string was dropped and leaked its escaping backslash, `\` was doubled and new lines showed up as a literal `\n`
+- fix: **Pruned RPC history** — when a node answers `eth_getLogs` with JSON-RPC error `4444` (pruned history, e.g. a non-archive node after pre-merge history expiry), rindexer now waits (1s, doubling to 30s) and asks again from the same block, logging `RPC node has no history for blocks <from> - <to>: "<node message>"` at error level with the fix: an RPC that keeps this history, or for a new index a `start_block` at or after the node's earliest available block ([docs](https://rindexer.xyz/docs/references/rpc-node-providers#pruned-non-archive-nodes)). Previously it shrank the range to two blocks and re-requested it in a tight loop with only a `Computed a fallback block range` warning, which no longer appears for these errors; with `fetch_concurrency` the backfill instead failed with `fetch_logs: stuck on range <from>-<to> after 10 retries`, and now waits. Historical indexing indexes and checkpoints nothing past the range until a node serves it; live indexing retries the same way, and a reorg detected meanwhile no longer moves it past the unserved blocks (the `dependency_events` live loop keeps its existing retry). An event whose backfill is stopped while waiting on a pruned range (or, with `fetch_concurrency`, is stopped early or ends in an error) no longer logs `Finished indexing historic events` / `Finished parallel indexing historic events` or moves on to live indexing ([#348](https://github.com/joshstevens19/rindexer/issues/348))
+- fix: `rindexer start all` exits with a non-zero status when the indexer fails to start, matching `rindexer start indexer` and `rindexer start graphql`
+- fix: csv storage now actually serializes writes to the same file — the writer lock was never acquired, so concurrent `append`/`append_bulk` calls could interleave rows
+- fix: **First-run postgres auto-start no longer needs `pg_isready`** — `rindexer start` no longer fails on first run when it auto-starts the `docker-compose.yml` postgres on a host without `pg_isready` installed; it now waits for the container using rindexer's own postgres client and your `DATABASE_URL` settings, so only docker is needed; a postgres that is up but rejects the login (e.g. wrong password) still fails fast and logs the real error; if the wait runs out (about 100 seconds, e.g. when `DATABASE_URL` is missing a password the server requires), rindexer makes one last connection attempt and logs the underlying connection error. The `Error connecting to database: …` error log now includes the underlying cause after the existing prefix (e.g. `invalid configuration: password missing`, `db error: FATAL: password authentication failed …`), so log alerts matching the prefix keep working. The `Failed to check Postgres status: …` error log line no longer exists, so update any log alerts matching it ([#230](https://github.com/joshstevens19/rindexer/issues/230))
 
 ### Features
 -------------------------------------------------
@@ -14,6 +19,142 @@
 -------------------------------------------------
 
 all release branches are deployed through `release/VERSION_NUMBER` branches
+
+# 1.2.1 - 8th December 2026
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/1.2.1
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.1/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.1/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.1/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.1/rindexer_win32-amd64.zip
+
+### Bug fixes
+-------------------------------------------------
+- fix: filter conditions comparing an integer value with a decimal literal like `$value > 0.5` no longer fail with a parse error
+
+### Features
+-------------------------------------------------
+- feat: GitHub releases now include that version's changelog section.
+- feat: **Single-contract indexer codegen** — `rindexer codegen indexer <contract_name>` now regenerates only that contract's handler file, so the custom logic you have written in your other indexers is no longer overwritten when you add a contract. The name is matched case insensitively against the contract `name` in `rindexer.yaml` (including its `Filter` suffix) or the generated snake_case file name, and an unknown name fails with the list of available contracts. Omitting the argument keeps the existing generate-all behaviour, and `all_handlers.rs` is still rebuilt from the full manifest so nothing stops being indexed — the CLI warns when another contract's handler file does not exist yet ([#101](https://github.com/joshstevens19/rindexer/issues/101)).
+
+# 1.2.0 - 6th December 2026
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/1.2.0
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.0/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.0/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.0/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.0/rindexer_win32-amd64.zip
+
+### Bug fixes
+-------------------------------------------------
+- fix: event params with a fixed size array type (e.g. `uint256[2]` in Curve `AddLiquidity`) now get array columns in Postgres and ClickHouse. Before, `uint256[2]` got a scalar `VARCHAR(78)` column that the array value could not be written into, and `address[2]` panicked with `Unsupported type`
+- fix: `format_value` in chat `template_inline` no longer drops the leading zeros of the fraction (`1050000000000000000` with 18 decimals showed `1.50000000000000000` instead of `1.05`) and now formats amounts above the u64 range instead of printing the raw value
+- fix: stream and chat `conditions` with a single `=` (e.g. `"=1"`) or a bare value in an `||`/`&&` list (e.g. `"0xabc || 0xdef"`) now match as equality instead of failing to parse and dropping every event
+- fix: a negative number in `indexed_1`/`indexed_2`/`indexed_3` (e.g. an `int24` tick like `-887220`) is now encoded as a two's complement topic instead of being hashed, so the filter matches the events
+- fix: **a replaced head block is now detected as a reorg** — a different block at a height already in the reorg window, with the same parent, used to overwrite the stored hash and keep the replaced block's events. It now rolls back from the fork point, logged as `Head hash mismatch — reorg detected`. A head or parent hash mismatch from an inconsistent RPC response (e.g. load-balanced nodes disagreeing) is ignored when the re-fetched window is unchanged, logged as `{Head|Parent} hash mismatch from inconsistent RPC response - ignoring`. Log text change: the endpoint-switch suspend/resume logs now say `reorg hash validation` instead of `parent-hash`; update log-grep alerts matching the old text.
+- fix: a table `if`/`filter` condition with an `@column` table reference (e.g. `if: "$value > @balance"`) or a quoted string literal no longer fails manifest validation with "not found in event ABI"
+- fix: a `storage.csv.path` without a `./` prefix (e.g. `generated_csv`, `data/csv`, or an absolute path) no longer panics with `StripPrefixError` before `rindexer start` or `rindexer codegen` can run. A path that already starts with `./` is unchanged
+- fix: `filter_expression` and `conditions` comparing a zero or positive value against a negative number (e.g. `tick > -100`) no longer fail to evaluate and drop the event
+
+### Features
+-------------------------------------------------
+- feat: `reorg_safe_distance: true` on HyperEVM (chain id `999`) and HyperEVM testnet (`998`) now defaults to 24 blocks instead of the 64-block fallback for unknown chains. HyperEVM blocks are secured by HyperBFT, which has one-block finality, so live indexing trails the head by 24 blocks instead of 64. The default RPC lag threshold and the default reorg block-hash window (twice the distance) on these chains are derived from the same value. A custom `reorg_safe_distance: <blocks>` still takes precedence.
+
+# 1.1.0 - 27th November 2026
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/1.1.0
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v1.1.0/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v1.1.0/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v1.1.0/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v1.1.0/rindexer_win32-amd64.zip
+
+### Breaking changes
+-------------------------------------------------
+- breaking: **`StartDetails` requires embedding lifecycle flags** — Rust-mode projects that construct `StartDetails` directly must add `manage_process_signals: true` and `disable_health_server: false` to preserve the existing standalone behavior. Embedding hosts can set `manage_process_signals: false` to own SIGTERM/SIGINT handling and `disable_health_server: true` to expose their own health endpoint. New projects generated by `rindexer new rust` include these fields automatically.
+- breaking: `create_client` keeps the multi-url signature `(network, rpc_urls: &[String], ...)`, and `create_client_with_shared_tip_logs` takes that same list plus `shared_tip_logs`. Typings generated by rindexer 1.0.0 call the single-url form and must be regenerated with `rindexer codegen typings`.
+
+### Bug fixes
+-------------------------------------------------
+- fix: the embedded GraphQL server no longer takes the Postgres URL as a process argument, so `ps` does not print the database password. It reads `RINDEXER_GRAPHQL_DATABASE_URL`, which rindexer sets when it starts the server ([#222](https://github.com/joshstevens19/rindexer/issues/222)).
+- fix: an ABI with two events of the same name (different inputs) no longer generates duplicate Rust types, which failed to compile. Each copy is named `Name_0`, `Name_1`, … (same suffix alloy uses), including its table. A name that appears once is unchanged, so existing projects do not need `rindexer codegen typings`. `include_events`, filters, streams and `index_event_in_order` still use the original ABI name. Run codegen only if you were hitting this and want the new types ([#152](https://github.com/joshstevens19/rindexer/issues/152)).
+- fix: a checkout no longer runs Git LFS. `documentation/docs/public/releases/resources.zip` was an unused LFS file, and `.gitattributes` marked it (and `*.tar.gz`) as `filter=lfs`, so clones aborted with `git-lfs: command not found` when Git LFS was not installed. A full clone is still about 3GB until the historical release binaries are removed from history.
+- fix: live indexing after a historic resync now starts at the block after the last one historic processed. It used to start at that block, so its logs reached event handlers and streams a second time. This affected projects without a stored last-synced cursor; a postgres, clickhouse, csv or streams cursor already resumed at `last_synced + 1`. A start one past the latest block is now an empty historic range, not an error, so the handoff also succeeds when no new block has landed since. Dependency-ordered live indexing also starts at the pass's start block when that block is past the end of its historic range, as non-ordered live indexing already did: with a stored cursor ahead of the RPC head, it no longer writes the blocks between the head and the cursor a second time.
+- fix: `openssl` and `postgres-openssl` are only pulled in by the `postgres` feature, the one place they are used. A build with `default-features = false` and without `postgres` no longer compiles or links OpenSSL.
+- fix: a batch that returns logs is now reported only through the block of its last log, since the next fetch starts from the block after that log. Progress and `BlockIndexingCompleted` no longer pass blocks whose logs can still arrive. Event handlers and streams see the same change: `found_in_request.to_block` is now the last log's block, not the end of the requested range.
+- fix: create the `rindexer_internal` schema when recording a custom-table operation, so the first upsert succeeds on a database that does not already have that schema. Reorg rollback creates `rindexer_internal.table_op_claim` before deleting claims in the reorged range, so a rollback also succeeds when that table was never written.
+- fix: **RPC failover near the tip, wrong-chain dispatch, and log redaction** — an `eth_getLogs` that fails over mid-request is discarded and retried (live indexing, historic backfill, and dependency-ordered live indexing), so a lagging replacement cannot advance the cursor past blocks it has not synced. Native-transfer indexing and dependency-ordered live indexing also suspend reorg validation when the active endpoint switches. An endpoint a concurrent probe has marked as the wrong chain is never dispatched, and fallback urls plus transport errors are redacted before `RpcLoggingLayer` writes them to the log.
+- fix: indexing status labels print as plain `SYNCING` / `LIVE` / `COMPLETED` again instead of the literal text `\x1b[32mLIVE\x1b[0m`. `tracing-subscriber` 0.3.20 started escaping control characters inside log messages, so the colour codes rindexer embedded in those labels were rendered verbatim ([#483](https://github.com/joshstevens19/rindexer/issues/483)).
+- fix: **non-ASCII names no longer crash or mis-parse** — three places walked a string by character index and then used that index as a byte offset. A contract, indexer, event or ABI input name containing a multi-byte character and ending in two upper-case letters (for example `naïveURI`) panicked with `Failed to get char`; a `$call(...)` expression or a `returns (...)` tuple field containing one was silently truncated (a field could be stored under the wrong column) or panicked with `byte index is not a char boundary`. Pure-ASCII names resolve to exactly the same identifiers as before, so no existing table or column is renamed.
+- fix: docs site no longer scrolls sideways on narrow screens. The home page install command wraps inside its block (and scrolls if a token is wider), and the mobile sidebar stays on screen and tappable from 320px up.
+
+### Features
+-------------------------------------------------
+- feat: **GraphQL CORS origins** — optional `graphql.cors.allowed_origins` lists the browser origins allowed to call the GraphQL API. Leave it unset (or omit `allowed_origins`) and every origin is still allowed, same as before. An empty list allows none. `*` in the list is not a wildcard ([#128](https://github.com/joshstevens19/rindexer/issues/128)).
+- feat: `networks[].hypersync.for` — `backfill` (default, unchanged) or `realtime`, which also serves head-range logs from [Envio HyperSync](https://docs.envio.dev/docs/HyperSync/overview)'s root-validated blocks instead of `eth_getLogs`. rindexer subscribes to the endpoint's `/height/sse` stream, polls `/height` alongside it, and waits up to 5s for HyperSync to ingest a block before fetching its logs; ranges HyperSync serves are complete for the blocks served. A `realtime` network does not use `shared_tip_logs` (its shared read comes from RPC): each live stream requests the tip itself, so a range that falls back to RPC costs one `eth_getLogs` per stream and is not re-asked when answered empty. Ranges it cannot serve (stream disconnected, wait timed out, query error) go to RPC, counted by the new `rindexer_hypersync_head_fallback_total{network,reason}` metric; also adds `rindexer_hypersync_archive_height{network}` and `rindexer_hypersync_height_stream_reconnects_total{network}`. Rust projects with a `hypersync` network must re-run `rindexer codegen typings` after upgrading (the generated `HypersyncConfig` literal now ends with `..Default::default()` so this is the last time a new knob requires it).
+
+# 1.0.0 - 14th November 2026
+
+1.0.0 is the first stable release of rindexer.
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/1.0.0
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v1.0.0/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v1.0.0/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v1.0.0/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v1.0.0/rindexer_win32-amd64.zip
+
+### Breaking changes
+-------------------------------------------------
+- breaking: Rust consumers using `default-features = false` must now explicitly enable their integrations (for example, `features = ["postgres"]`). The default feature set preserves existing integrations. When disabling PostgreSQL, regenerate typings with `rindexer codegen typings` and remove unused `PgType` imports from custom handlers; newly generated handlers omit that import.
+- breaking: PostgreSQL TLS now uses OpenSSL CA locations (`SSL_CERT_FILE` / `SSL_CERT_DIR`) instead of bundled and native Rustls roots. Custom Rust pools passed to `PostgresClient::from_connection` must use `postgres_openssl::MakeTlsConnector`; explicitly typed `raw_connection` results must use the same connector.
+
+### Bug fixes
+-------------------------------------------------
+- fix: order address-filtered logs before indexing and prevent cursor rewinds; timestamp enrichment preserves existing values and reports a missing block when historical retries cannot shrink further
+- fix: use the live polling head snapshot for historical targets, preventing false "RPC has gone back" logs at startup with a long `block_poll_frequency`.
+- fix: `dependency_events` on a contract without `address` (filter contract) no longer panics at startup with "Contract events config not found"; its events were treated as a cross-contract dependency because the runtime name carries a `Filter` suffix
+- fix: the reorg journal (`rindexer_internal.derived_op_log`) no longer drops `set`/`max`/`min` operations on `uint256`/`int256` columns with "invalid input syntax for type numeric"; their values were written as `'I256Numeric(..)'` instead of a number
+- fix: update the HTTP client and Solidity compiler dependencies used by rindexer.
+- fix: verify PostgreSQL certificates with trailing-dot DNS names, including Cloud SQL shared-CA certificates, without disabling certificate or hostname checks; required TLS never falls back to plaintext.
+- fix: respect `block_poll_frequency` in live-indexing stall warnings, waiting at least five minutes or twice the polling interval while keeping five-minute heartbeats; warning text now reports the effective timeout in seconds instead of a fixed "5 minutes".
+- fix: **Shared tip logs cover a head the RPC skipped** - when the polled head jumps from N to N+2, block N+1 is now read through the shared tip fetch (its header by hash, then its logs with the empty-answer re-ask) instead of by every live stream with its own filtered `eth_getLogs`, whose empty answer nothing re-checked. Applies to runs of at most 8 skipped blocks (fewer when `cache_blocks` is below 10) whose block below is cached.
+- fix: macOS release binaries statically link OpenSSL, require macOS 11.0 or newer, and use `/etc/ssl/cert.pem` for PostgreSQL TLS when `SSL_CERT_FILE` and `SSL_CERT_DIR` are unset.
+
+### Features
+-------------------------------------------------
+- feat: Optional `postgres`, `clickhouse`, `graphql`, `hypersync`, `phantom`, `discord`, `telegram`, `sns`, `redis`, and `rabbitmq` Cargo features let Rust indexers exclude unused drivers and SDKs. `graphql` includes `postgres`; builds without it skip the Node/GraphQL build and embedded binary. Startup rejects configured integrations missing their feature.
+- feat: **Shared tip-block log fetch** - live indexing reads each new tip block once per network with an unfiltered `eth_getLogs` shared by every live stream, which filters it locally, instead of one filtered call per stream per block; a block whose header has a non-zero logs bloom is re-asked while the upstream still answers empty, and a zero-bloom block costs no call. New `networks[].shared_tip_logs` knob (`enabled` default `true`, `empty_retry_deadline_ms` default `7000`, `cache_blocks` default `32`) and the `rindexer_shared_tip_logs_*` metrics. Supersedes the per-stream tip re-ask of 0.43.4; `rindexer_live_tip_empty_logs_total` is removed. Rust-mode projects pick it up after `rindexer codegen typings` (the regenerated `networks.rs` calls `create_client_with_shared_tip_logs`); an existing `networks.rs` keeps compiling, since `create_client` keeps its signature, and keeps the per-stream tip calls.
+
+# 0.43.4-beta - 5th October 2026
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/0.43.4
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v0.43.4/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v0.43.4/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v0.43.4/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v0.43.4/rindexer_win32-amd64.zip
+
+### Bug fixes
+-------------------------------------------------
+- fix: live indexing no longer marks a window synced when `eth_getLogs` returns no log for a tip block whose logs bloom says the stream can have events there; the window is held at that block and re-asked up to four times (about one block) first, and blocks arriving meanwhile wait for their own check. Upstreams that serve a block header before its logs, or a lagging upstream behind a load balancer, used to drop every event of one stream for that block with no error. New metric `rindexer_live_tip_empty_logs_total{network, outcome}`.
+- fix: `cargo clippy -D warnings` is green again on Rust 1.99 (the deprecated `fetch_update` in the task tracker and the `async_trait` double `must_use` on `ChainProvider` are allowed with a note).
+
+# 0.43.3-beta - 15th September 2026
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/0.43.3
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v0.43.3/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v0.43.3/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v0.43.3/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v0.43.3/rindexer_win32-amd64.zip
+
+### Bug fixes
+-------------------------------------------------
+- fix: **Chain-wide `filter:` contracts with custom `tables:` no longer fail startup** with `contract '<Name>FilterFilter' not found in manifest` (regression in v0.43.2, regardless of `reorg_handling`). The reorg rollback-plan setup looked an event's contract up by its registry name, which carries the `Filter` suffix twice for filter contracts that declare tables (their manifest entry is renamed once while resolving column types and once more when the event registry is built) while the manifest is re-read from disk; the lookup now falls back to matching filter contracts with the suffixes stripped and refuses an ambiguous match.
+
 
 # 0.43.1-beta - 0.43.2-beta - 13th September 2026
 

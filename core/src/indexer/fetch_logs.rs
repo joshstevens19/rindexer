@@ -1,38 +1,56 @@
-use crate::adaptive_concurrency::{AdaptiveConcurrency, ADAPTIVE_CONCURRENCY};
-use crate::blockclock::BlockClock;
+#[cfg(feature = "clickhouse")]
 use crate::database::clickhouse::client::ClickhouseClient;
-use crate::event::callback_registry::{EventCallbackRegistry, TraceCallbackRegistry};
-use crate::helpers::{halved_block_number, is_relevant_block};
-use crate::indexer::heartbeat::{HeartbeatAction, HeartbeatTracker};
-use crate::indexer::reorg::{
-    detect_and_handle_reorg, reorg_safe_distance_for_chain, ReorgContext, ReorgCoordinator,
-};
-use crate::metrics::indexing as metrics;
+#[cfg(feature = "postgres")]
 use crate::PostgresClient;
 use crate::{
-    event::{config::EventProcessingConfig, RindexerEventFilter},
-    indexer::{reorg::handle_chain_notification, IndexingEventProgressStatus},
+    adaptive_concurrency::{AdaptiveConcurrency, ADAPTIVE_CONCURRENCY},
+    blockclock::BlockClock,
+    event::{
+        callback_registry::{EventCallbackRegistry, TraceCallbackRegistry},
+        config::EventProcessingConfig,
+        RindexerEventFilter,
+    },
+    helpers::{halved_block_number, is_relevant_block},
+    indexer::{
+        heartbeat::{HeartbeatAction, HeartbeatTracker},
+        reorg::{
+            detect_and_handle_reorg, handle_chain_notification, reorg_safe_distance_for_chain,
+            ReorgContext, ReorgCoordinator,
+        },
+        tip_logs::{filter_logs_for_stream, SharedTipLogs, TipLookup},
+        IndexingEventProgressStatus,
+    },
     is_running,
+    metrics::indexing as metrics,
     provider::{ChainProvider, ProviderError},
 };
 use alloy::{
-    primitives::{B256, U64},
+    primitives::{Address, B256, U64},
     rpc::types::Log,
 };
 use lru::LruCache;
 use rand::{random_bool, random_ratio};
 use regex::Regex;
-use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{error::Error, str::FromStr, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
-use tokio::{sync::mpsc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashSet},
+    error::Error,
+    num::NonZeroUsize,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, Mutex},
+    time::Instant,
+};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-/// Metadata for a processed block, used for reorg detection via parent hash chain validation.
+/// Metadata for a processed block, used for reorg detection via hash chain validation.
 #[allow(dead_code)]
 pub struct BlockMeta {
     pub hash: B256,
@@ -53,9 +71,20 @@ pub struct ReorgInfo {
 pub struct FetchLogsResult {
     pub logs: Vec<Log>,
     pub from_block: U64,
+    /// The last block this batch covers; progress advances to it once the batch is handled.
     pub to_block: U64,
     /// If set, a reorg was detected. Consumer should clean up storage before re-indexing.
     pub reorg: Option<ReorgInfo>,
+}
+
+/// The last block a fetch of `..=to_block` that returned `logs` covers. With logs the stream
+/// fetches again from the block after the last log, so the blocks after it are not covered
+/// yet: reporting them would let progress (and `BlockIndexingCompleted`) pass blocks whose
+/// logs can still arrive in the next batch.
+pub(crate) fn covered_to_block(logs: &[Log], to_block: U64) -> U64 {
+    logs.last()
+        .and_then(|log| log.block_number)
+        .map_or(to_block, |block| U64::from(block).min(to_block))
 }
 
 pub fn fetch_logs_stream(
@@ -117,6 +146,9 @@ pub fn fetch_logs_stream(
 
                 let (worker_tx, mut worker_rx) =
                     mpsc::channel::<SequencedFetchBatch>(effective_concurrency * 2);
+                // The dispatcher's sub-range count; the backfill is finished only once each of
+                // them was delivered complete.
+                let sub_ranges = total_blocks.div_ceil(chunk_size);
 
                 let active_workers = Arc::new(AtomicUsize::new(0));
                 let worker_done_notify = Arc::new(tokio::sync::Notify::new());
@@ -137,7 +169,10 @@ pub fn fetch_logs_stream(
                     let mut sequence_id: u64 = 0;
 
                     while next_from <= snapshot_to_block {
-                        if !is_running() || dispatcher_cancel.is_cancelled() {
+                        if !is_running()
+                            || dispatcher_cancel.is_cancelled()
+                            || worker_tx.is_closed()
+                        {
                             break;
                         }
 
@@ -153,6 +188,9 @@ pub fn fetch_logs_stream(
                                 break;
                             }
                             notified.await;
+                        }
+                        if worker_tx.is_closed() {
+                            break;
                         }
 
                         dispatcher_active.fetch_add(1, Ordering::Release);
@@ -194,23 +232,47 @@ pub fn fetch_logs_stream(
                 });
 
                 // Reorder buffer: forwards worker results in strict sequence_id order.
+                // Resolves to whether every result reached the consumer without an error.
                 let reorder_tx = tx.clone();
                 let reorder_handle = tokio::spawn(async move {
                     let mut buffer = ReorderBuffer::new();
-                    while let Some(batch) = worker_rx.recv().await {
+                    loop {
+                        // A worker waiting on pruned history sends nothing, so a dropped
+                        // consumer is noticed here rather than on the next send.
+                        let batch = tokio::select! {
+                            batch = worker_rx.recv() => batch,
+                            _ = reorder_tx.closed() => return false,
+                        };
+                        let Some(batch) = batch else { break };
                         for r in buffer.accept(batch) {
-                            if reorder_tx.send(r).await.is_err() {
-                                return;
+                            let failed = r.is_err();
+                            // The consumer stops at the first error. Returning drops
+                            // `worker_rx`, which stops the dispatcher and the workers too.
+                            if reorder_tx.send(r).await.is_err() || failed {
+                                return false;
                             }
                         }
+                        if buffer.halted() {
+                            return false;
+                        }
                     }
+                    // The workers are gone. A dispatcher that stopped early, or a worker whose
+                    // final batch was lost, leaves sub-ranges undelivered.
+                    buffer.next_expected() == sub_ranges
                 });
 
                 if let Err(e) = dispatcher_handle.await {
                     error!("{} - Dispatcher task failed: {:?}", config.info_log_name(), e);
                 }
-                if let Err(e) = reorder_handle.await {
-                    error!("{} - Reorder task failed: {:?}", config.info_log_name(), e);
+                match reorder_handle.await {
+                    Ok(true) => {}
+                    // A sub-range ended in an error (or the consumer is gone), so blocks were
+                    // left unindexed: not finished, and no live handoff.
+                    Ok(false) => return,
+                    Err(e) => {
+                        error!("{} - Reorder task failed: {:?}", config.info_log_name(), e);
+                        return;
+                    }
                 }
 
                 info!(
@@ -240,7 +302,9 @@ pub fn fetch_logs_stream(
                         original_max_limit,
                         config.cancel_token().clone(),
                         reorg_coordinator,
+                        #[cfg(feature = "postgres")]
                         config.postgres(),
+                        #[cfg(feature = "clickhouse")]
                         config.clickhouse(),
                         &registry,
                         trace_registry.as_deref(),
@@ -275,8 +339,13 @@ pub fn fetch_logs_stream(
             }
         }
 
+        let mut pruned_history_retries: u32 = 0;
         while current_filter.from_block() <= snapshot_to_block {
             if !is_running() || config.cancel_token().is_cancelled() {
+                if pruned_history_retries > 0 {
+                    // Stopped with this range unserved: not finished, and no live handoff.
+                    return;
+                }
                 break;
             }
 
@@ -306,6 +375,29 @@ pub fn fetch_logs_stream(
             }
 
             if let Some(result) = result {
+                if let Some(message) = &result.pruned_history {
+                    let delay = pruned_history_retry_delay(pruned_history_retries);
+                    pruned_history_retries = pruned_history_retries.saturating_add(1);
+                    log_pruned_history(
+                        &config.info_log_name(),
+                        IndexingEventProgressStatus::syncing_log(),
+                        current_filter.from_block(),
+                        current_filter.to_block(),
+                        message,
+                        delay,
+                    );
+                    tokio::select! {
+                        _ = wait_to_retry_pruned_history(delay, config.cancel_token()) => {}
+                        _ = tx.closed() => return,
+                    }
+                    continue;
+                }
+                // Only progress ends the wait for history; a resized retry of the same blocks
+                // keeps the backoff.
+                if result.next.from_block() > current_filter.from_block() {
+                    pruned_history_retries = 0;
+                }
+
                 // Useful for occasionally breaking out of temporary limitations or parsing errors
                 // that lock down to a `1` block limitation. Returns back to the original
                 let new_max_block_range_limitation = if random_bool(0.10) {
@@ -317,7 +409,8 @@ pub fn fetch_logs_stream(
                 current_filter = result.next;
                 max_block_range_limitation = new_max_block_range_limitation;
             } else {
-                break;
+                // A terminal historic error must not hand the unresolved range to live indexing.
+                return;
             }
         }
 
@@ -345,7 +438,9 @@ pub fn fetch_logs_stream(
                 original_max_limit,
                 config.cancel_token().clone(),
                 reorg_coordinator,
+                #[cfg(feature = "postgres")]
                 config.postgres(),
+                #[cfg(feature = "clickhouse")]
                 config.clickhouse(),
                 &registry,
                 trace_registry.as_deref(),
@@ -360,6 +455,9 @@ pub fn fetch_logs_stream(
 struct ProcessHistoricLogsStreamResult {
     pub next: RindexerEventFilter,
     pub max_block_range_limitation: Option<U64>,
+    /// The node's message when it said it pruned this range's history (JSON-RPC 4444). `next`
+    /// is then the same range, to ask for again after a pause.
+    pub pruned_history: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -397,6 +495,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
         return Some(ProcessHistoricLogsStreamResult {
             next: current_filter.set_from_block(to_block).set_to_block(to_block + U64::from(1)),
             max_block_range_limitation,
+            pruned_history: None,
         });
     }
 
@@ -417,8 +516,16 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
         );
     }
 
+    let switches_before = cached_provider.endpoint_switches();
     match cached_provider.get_logs(&current_filter).await {
         Ok(logs) => {
+            if cached_provider.endpoint_switches() != switches_before {
+                return Some(ProcessHistoricLogsStreamResult {
+                    next: current_filter,
+                    max_block_range_limitation,
+                    pruned_history: None,
+                });
+            }
             debug!(
                 "{} - {} - topic_id {}, Logs: {} from {} to {}",
                 info_log_name,
@@ -432,6 +539,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
             let logs_empty = logs.is_empty();
             // clone here over the full logs way less overhead
             let last_log = logs.last().cloned();
+            let covered_to = covered_to_block(&logs, to_block);
 
             if !logs_empty {
                 info!(
@@ -445,18 +553,39 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
             }
 
             if timestamps {
-                if let Ok(logs) = block_clock.attach_log_timestamps(logs).await {
-                    sender.send(Ok(FetchLogsResult { logs, from_block, to_block, reorg: None }));
-                } else {
-                    return Some(ProcessHistoricLogsStreamResult {
-                        next: current_filter
-                            .set_from_block(from_block)
-                            .set_to_block(halved_block_number(to_block, from_block)),
-                        max_block_range_limitation,
-                    });
+                match block_clock.attach_log_timestamps(logs).await {
+                    Ok(logs) => {
+                        sender.send(Ok(FetchLogsResult {
+                            logs,
+                            from_block,
+                            to_block: covered_to,
+                            reorg: None,
+                        }));
+                    }
+                    Err(error) => {
+                        let halved_to_block = halved_block_number(to_block, from_block);
+                        if halved_to_block >= to_block && error.is_missing_block_in_range() {
+                            sender.send(Err(Box::new(error)));
+                            return None;
+                        }
+                        // Provider failures may be transient even when the range cannot shrink.
+                        // Return that range for another fetch instead of dropping its logs.
+                        return Some(ProcessHistoricLogsStreamResult {
+                            next: current_filter
+                                .set_from_block(from_block)
+                                .set_to_block(halved_to_block),
+                            max_block_range_limitation,
+                            pruned_history: None,
+                        });
+                    }
                 }
             } else {
-                sender.send(Ok(FetchLogsResult { logs, from_block, to_block, reorg: None }));
+                sender.send(Ok(FetchLogsResult {
+                    logs,
+                    from_block,
+                    to_block: covered_to,
+                    reorg: None,
+                }));
             }
 
             if logs_empty {
@@ -487,6 +616,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                 return Some(ProcessHistoricLogsStreamResult {
                     next: current_filter.set_from_block(next_from_block).set_to_block(new_to_block),
                     max_block_range_limitation,
+                    pruned_history: None,
                 });
             }
 
@@ -518,10 +648,30 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                 return Some(ProcessHistoricLogsStreamResult {
                     next: current_filter.set_from_block(next_from_block).set_to_block(new_to_block),
                     max_block_range_limitation,
+                    pruned_history: None,
                 });
             }
         }
         Err(err) => {
+            // Same hazard as the success path: the error (or the suggested
+            // smaller range inside it) may belong to a different endpoint
+            // than the one the range was sized for. Retry unchanged.
+            if cached_provider.endpoint_switches() != switches_before {
+                return Some(ProcessHistoricLogsStreamResult {
+                    next: current_filter,
+                    max_block_range_limitation,
+                    pruned_history: None,
+                });
+            }
+
+            if let Some(message) = pruned_history_message(&err) {
+                return Some(ProcessHistoricLogsStreamResult {
+                    next: current_filter,
+                    max_block_range_limitation,
+                    pruned_history: Some(message),
+                });
+            }
+
             // This is fundamental to the rindexer flow. We intentionally fetch a large block range
             // to get information on what the ideal block range should be.
             if let Some(retry_result) = retry_with_block_range(
@@ -556,6 +706,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                         .set_from_block(U64::from(retry_result.from))
                         .set_to_block(U64::from(retry_result.to)),
                     max_block_range_limitation: retry_result.max_block_range,
+                    pruned_history: None,
                 });
             }
 
@@ -576,6 +727,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
             return Some(ProcessHistoricLogsStreamResult {
                 next: current_filter.set_from_block(from_block).set_to_block(halved_to_block),
                 max_block_range_limitation,
+                pruned_history: None,
             });
         }
     }
@@ -621,6 +773,10 @@ struct SequencedFetchBatch {
     sequence_id: u64,
     results: Vec<Result<FetchLogsResult, Box<dyn Error + Send>>>,
     is_final: bool,
+    /// On the final batch: whether the worker covered its whole sub-range. One that stopped
+    /// early (shutdown, cancellation, a closed consumer, an error) sends `false`, and the
+    /// reorder buffer releases nothing after it.
+    complete: bool,
 }
 
 /// In-order delivery buffer for parallel-worker batches.
@@ -640,19 +796,28 @@ struct SequencedFetchBatch {
 struct ReorderBuffer {
     next_expected: u64,
     pending: BTreeMap<u64, PendingSlot>,
+    /// Set once an incomplete sub-range is delivered: everything after it stays held back.
+    halted: bool,
 }
 
 struct PendingSlot {
     batches: Vec<SequencedFetchBatch>,
     finalized: bool,
+    complete: bool,
 }
 
 impl ReorderBuffer {
     fn new() -> Self {
-        Self { next_expected: 0, pending: BTreeMap::new() }
+        Self { next_expected: 0, pending: BTreeMap::new(), halted: false }
     }
 
-    #[cfg(test)]
+    /// True once a sub-range ended without covering all its blocks; later ones are never
+    /// released, so they cannot be indexed (and checkpointed) past the gap.
+    fn halted(&self) -> bool {
+        self.halted
+    }
+
+    /// The first sub-range not yet delivered complete.
     fn next_expected(&self) -> u64 {
         self.next_expected
     }
@@ -669,32 +834,41 @@ impl ReorderBuffer {
         batch: SequencedFetchBatch,
     ) -> Vec<Result<FetchLogsResult, Box<dyn Error + Send>>> {
         let mut out = Vec::new();
+        if self.halted {
+            return out;
+        }
         let sid = batch.sequence_id;
-        let is_final = batch.is_final;
+        let finished = batch.is_final.then_some(batch.complete);
 
         if sid == self.next_expected {
             out.extend(batch.results);
 
-            if is_final {
+            // Advance past each finished sub-range, stopping at one that is still running
+            // or that ended incomplete.
+            let mut finished = finished;
+            while let Some(complete) = finished {
+                if !complete {
+                    self.halted = true;
+                    break;
+                }
                 self.next_expected = self.next_expected.saturating_add(1);
-                while let Some(slot) = self.pending.remove(&self.next_expected) {
+                finished = None;
+                if let Some(slot) = self.pending.remove(&self.next_expected) {
                     for b in slot.batches {
                         out.extend(b.results);
                     }
-                    if slot.finalized {
-                        self.next_expected = self.next_expected.saturating_add(1);
-                    } else {
-                        break;
-                    }
+                    finished = slot.finalized.then_some(slot.complete);
                 }
             }
         } else {
-            let slot = self
-                .pending
-                .entry(sid)
-                .or_insert_with(|| PendingSlot { batches: Vec::new(), finalized: false });
-            if is_final {
+            let slot = self.pending.entry(sid).or_insert_with(|| PendingSlot {
+                batches: Vec::new(),
+                finalized: false,
+                complete: false,
+            });
+            if let Some(complete) = finished {
                 slot.finalized = true;
+                slot.complete = complete;
             }
             slot.batches.push(batch);
         }
@@ -734,6 +908,7 @@ impl Drop for WorkerDropGuard {
                     "worker panicked or was cancelled without sending results",
                 )) as Box<dyn Error + Send>)],
                 is_final: true,
+                complete: false,
             };
             if self.tx.try_send(error_batch).is_err() {
                 error!(
@@ -785,14 +960,28 @@ async fn parallel_worker(
     const MAX_STUCK_ITERATIONS: usize = 10;
     let mut stuck_iterations: usize = 0;
     let mut last_range: Option<(U64, U64)> = None;
+    let mut pruned_history_retries: u32 = 0;
+
+    // Whether every block of the sub-range was fetched; a stop or error leaves it false, so
+    // the final batch holds back the sub-ranges after this one.
+    let mut complete = false;
 
     while current_filter.from_block() <= sub_range_end {
-        if !is_running() || cancel_token.is_cancelled() {
+        if !is_running() || cancel_token.is_cancelled() || tx.is_closed() {
             break;
         }
 
-        controller.wait_for_backoff().await;
+        // A stop during the backoff must not be followed by another request.
+        tokio::select! {
+            _ = controller.wait_for_backoff() => {}
+            _ = cancel_token.cancelled() => {}
+            _ = tx.closed() => {}
+        }
+        if !is_running() || cancel_token.is_cancelled() || tx.is_closed() {
+            break;
+        }
 
+        let switches_before = cached_provider.endpoint_switches();
         let (maybe_result, next_state, error_kind) = fetch_logs_once(
             timestamps,
             &block_clock,
@@ -804,8 +993,42 @@ async fn parallel_worker(
         )
         .await;
 
+        // Drop the batch when the transport failed over mid-fetch. The range
+        // was computed against the previous endpoint; a lagging replacement
+        // can return an empty log set for blocks it has not reached.
+        if cached_provider.endpoint_switches() != switches_before {
+            stuck_iterations = stuck_iterations.saturating_add(1);
+            if stuck_iterations >= MAX_STUCK_ITERATIONS {
+                error!(
+                    "{} - worker for sid={} failed over {} times on range {}-{}; \
+                     failing this sub-range so downstream can advance",
+                    info_log_name,
+                    state.sequence_id,
+                    stuck_iterations,
+                    current_filter.from_block(),
+                    current_filter.to_block()
+                );
+                results.push(Err(Box::new(std::io::Error::other(format!(
+                    "fetch_logs: endpoint failed over {} times on range {}-{}",
+                    stuck_iterations,
+                    current_filter.from_block(),
+                    current_filter.to_block()
+                ))) as Box<dyn Error + Send>));
+                break;
+            }
+            info!(
+                "{} - RPC endpoint switched during historic eth_getLogs for blocks {}-{}; discarding the result and retrying the range",
+                info_log_name,
+                current_filter.from_block(),
+                current_filter.to_block()
+            );
+            state.max_block_range_limitation = state.original_max_limit;
+            continue;
+        }
+
         match maybe_result {
             Some(fetch_result) => {
+                pruned_history_retries = 0;
                 controller.record_success();
                 results.push(Ok(fetch_result));
 
@@ -815,6 +1038,7 @@ async fn parallel_worker(
                             sequence_id: state.sequence_id,
                             results: std::mem::take(&mut results),
                             is_final: false,
+                            complete: false,
                         })
                         .await
                         .is_err()
@@ -832,6 +1056,23 @@ async fn parallel_worker(
 
         match next_state {
             Some(next) => {
+                if let Some(message) = &next.pruned_history {
+                    let delay = pruned_history_retry_delay(pruned_history_retries);
+                    pruned_history_retries = pruned_history_retries.saturating_add(1);
+                    log_pruned_history(
+                        &info_log_name,
+                        IndexingEventProgressStatus::syncing_log(),
+                        current_filter.from_block(),
+                        current_filter.to_block(),
+                        message,
+                        delay,
+                    );
+                    tokio::select! {
+                        _ = wait_to_retry_pruned_history(delay, &cancel_token) => {}
+                        _ = tx.closed() => {}
+                    }
+                    continue;
+                }
                 let new_range = (next.next.from_block(), next.next.to_block());
                 if last_range == Some(new_range) && error_kind.is_some() {
                     stuck_iterations += 1;
@@ -862,13 +1103,22 @@ async fn parallel_worker(
                     next.max_block_range_limitation
                 };
             }
-            None => break,
+            // `fetch_logs_once` has no next range once the sub-range is covered.
+            None => {
+                complete = true;
+                break;
+            }
         }
     }
 
     // Send final batch (may be empty, but must carry is_final=true)
     let _ = tx
-        .send(SequencedFetchBatch { sequence_id: state.sequence_id, results, is_final: true })
+        .send(SequencedFetchBatch {
+            sequence_id: state.sequence_id,
+            results,
+            is_final: true,
+            complete: complete || current_filter.from_block() > sub_range_end,
+        })
         .await;
     guard.sent = true;
     // Counter release + notify happen in WorkerDropGuard::drop when `guard`
@@ -885,6 +1135,75 @@ async fn parallel_worker(
 enum FetchErrorKind {
     RateLimit,
     Other,
+}
+
+/// JSON-RPC error code for blocks whose history the node pruned (execution-apis, EIP-4444).
+const PRUNED_HISTORY_ERROR_CODE: i64 = 4444;
+/// Pause before asking again for a pruned range: doubles per attempt from the min to the max.
+const PRUNED_HISTORY_RETRY_MIN: Duration = Duration::from_secs(1);
+const PRUNED_HISTORY_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The node's message if `error` says it pruned the requested history: JSON-RPC code 4444,
+/// as an RPC error or in the body of a non-2xx HTTP response. The code decides, not the wording.
+fn pruned_history_message(error: &ProviderError) -> Option<String> {
+    let ProviderError::RequestFailed(error) = error else {
+        return None;
+    };
+    if let Some(payload) = error.as_error_resp() {
+        return (payload.code == PRUNED_HISTORY_ERROR_CODE).then(|| payload.message.to_string());
+    }
+    let body = &error.as_transport_err()?.as_http_error()?.body;
+    let error = serde_json::from_str::<serde_json::Value>(body).ok()?.get("error")?.clone();
+    (error.get("code")?.as_i64()? == PRUNED_HISTORY_ERROR_CODE).then(|| {
+        error.get("message").and_then(|message| message.as_str()).unwrap_or_default().to_string()
+    })
+}
+
+fn pruned_history_retry_delay(retries: u32) -> Duration {
+    PRUNED_HISTORY_RETRY_MIN.saturating_mul(1 << retries.min(5)).min(PRUNED_HISTORY_RETRY_MAX)
+}
+
+/// Waits `delay` before a pruned range is asked for again, ending early on shutdown or when
+/// `cancel_token` is cancelled. Callers check those at the top of their loop.
+async fn wait_to_retry_pruned_history(delay: Duration, cancel_token: &CancellationToken) {
+    let deadline = Instant::now() + delay;
+    loop {
+        let now = Instant::now();
+        if now >= deadline || !is_running() {
+            return;
+        }
+        tokio::select! {
+            _ = cancel_token.cancelled() => return,
+            _ = tokio::time::sleep((deadline - now).min(Duration::from_secs(1))) => {}
+        }
+    }
+}
+
+fn log_pruned_history(
+    info_log_name: &str,
+    status: impl std::fmt::Display,
+    from_block: U64,
+    to_block: U64,
+    message: &str,
+    retry_in: Duration,
+) {
+    error!(
+        "{} - {} - RPC node has no history for blocks {} - {}: \"{}\". Retrying in {:?}. Use an RPC that keeps this history (an archive node); a new index can instead set start_block at or after the node's earliest available block",
+        info_log_name, status, from_block, to_block, message, retry_in
+    );
+}
+
+/// Moves the live cursor back to a reorg's first block, never forward: blocks before it that
+/// are still unserved (a window waiting on pruned history) must be fetched, not skipped.
+fn rewind_to_fork(
+    filter: RindexerEventFilter,
+    last_seen_block_number: U64,
+    fork_block: u64,
+) -> (RindexerEventFilter, U64) {
+    let fork_block = U64::from(fork_block);
+    let from_block = filter.from_block().min(fork_block);
+    let last_seen = last_seen_block_number.min(fork_block.saturating_sub(U64::from(1)));
+    (filter.set_from_block(from_block), last_seen)
 }
 
 fn classify_fetch_error(err: &ProviderError) -> FetchErrorKind {
@@ -941,6 +1260,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
             Some(ProcessHistoricLogsStreamResult {
                 next: current_filter.set_from_block(to_block).set_to_block(to_block + U64::from(1)),
                 max_block_range_limitation,
+                pruned_history: None,
             }),
             None,
         );
@@ -950,6 +1270,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
         Ok(logs) => {
             let logs_empty = logs.is_empty();
             let last_log = logs.last().cloned();
+            let covered_to = covered_to_block(&logs, to_block);
 
             if !logs_empty {
                 info!(
@@ -964,7 +1285,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
 
             let result = if timestamps {
                 if let Ok(logs) = block_clock.attach_log_timestamps(logs).await {
-                    Some(FetchLogsResult { logs, from_block, to_block, reorg: None })
+                    Some(FetchLogsResult { logs, from_block, to_block: covered_to, reorg: None })
                 } else {
                     return (
                         None,
@@ -973,12 +1294,13 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                                 .set_from_block(from_block)
                                 .set_to_block(halved_block_number(to_block, from_block)),
                             max_block_range_limitation,
+                            pruned_history: None,
                         }),
                         Some(FetchErrorKind::Other),
                     );
                 }
             } else {
-                Some(FetchLogsResult { logs, from_block, to_block, reorg: None })
+                Some(FetchLogsResult { logs, from_block, to_block: covered_to, reorg: None })
             };
 
             if logs_empty {
@@ -998,6 +1320,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                                 .set_from_block(next_from_block)
                                 .set_to_block(new_to_block),
                             max_block_range_limitation,
+                            pruned_history: None,
                         }),
                         None,
                     )
@@ -1024,6 +1347,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                                 .set_from_block(next_from_block)
                                 .set_to_block(new_to_block),
                             max_block_range_limitation,
+                            pruned_history: None,
                         }),
                         None,
                     )
@@ -1031,6 +1355,17 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
             }
         }
         Err(err) => {
+            if let Some(message) = pruned_history_message(&err) {
+                return (
+                    None,
+                    Some(ProcessHistoricLogsStreamResult {
+                        next: current_filter,
+                        max_block_range_limitation,
+                        pruned_history: Some(message),
+                    }),
+                    None,
+                );
+            }
             let kind = classify_fetch_error(&err);
 
             if let Some(retry_result) = retry_with_block_range(
@@ -1049,6 +1384,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                             .set_from_block(U64::from(retry_result.from))
                             .set_to_block(U64::from(retry_result.to)),
                         max_block_range_limitation: retry_result.max_block_range,
+                        pruned_history: None,
                     }),
                     Some(kind),
                 );
@@ -1071,6 +1407,7 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                 Some(ProcessHistoricLogsStreamResult {
                     next: current_filter.set_from_block(from_block).set_to_block(halved_to_block),
                     max_block_range_limitation,
+                    pruned_history: None,
                 }),
                 Some(kind),
             );
@@ -1078,6 +1415,110 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
     }
 
     (None, None, None)
+}
+
+/// What the shared tip-block cache did for a live window that ends at the tip.
+enum TipWindowFetch {
+    /// The window's logs: filtered from the cache, or the stream's own `eth_getLogs` when the
+    /// cache could not serve the window.
+    Fetched(Result<Vec<Log>, ProviderError>),
+    /// A block of the window is still being fetched; wake on the cache's `notified` future.
+    Wait,
+}
+
+/// Serves the live window of `current_filter`, which ends at the tip the stream polled
+/// (`tip_hash`), from the shared cache. `contract_address` is the snapshot this window would
+/// have sent to `eth_getLogs`; the stream's own call is the fallback, counted by reason.
+async fn fetch_tip_window(
+    tip_logs: &SharedTipLogs,
+    cached_provider: &dyn ChainProvider,
+    current_filter: &RindexerEventFilter,
+    contract_address: &Option<HashSet<Address>>,
+    tip_hash: B256,
+    info_log_name: &str,
+) -> TipWindowFetch {
+    let from_block = current_filter.from_block();
+    let to_block = current_filter.to_block();
+    let fetched: Result<Vec<Log>, ProviderError> =
+        match tip_logs.lookup(from_block.to::<u64>(), to_block.to::<u64>(), tip_hash) {
+            TipLookup::ServeTip(logs) => {
+                Ok(filter_logs_for_stream(&logs, contract_address, current_filter))
+            }
+            TipLookup::ServeWindow(blocks) => Ok(blocks
+                .iter()
+                .flat_map(|logs| filter_logs_for_stream(logs, contract_address, current_filter))
+                .collect()),
+            TipLookup::ServePrefixByRpcPlusTip(tip) => {
+                let prefix = if from_block < to_block {
+                    let prefix_filter =
+                        current_filter.clone().set_to_block(to_block - U64::from(1));
+                    cached_provider.get_logs(&prefix_filter).await
+                } else {
+                    Ok(Vec::new())
+                };
+                prefix.map(|mut logs| {
+                    logs.extend(filter_logs_for_stream(&tip, contract_address, current_filter));
+                    logs.sort_by_key(|log| (log.block_number, log.log_index));
+                    logs
+                })
+            }
+            TipLookup::Wait { oldest_pending, first_seen } => {
+                let waited = first_seen.elapsed();
+                if waited < tip_logs.stream_wait_budget() {
+                    return TipWindowFetch::Wait;
+                }
+                metrics::record_shared_tip_logs_fallback(tip_logs.network(), "wait_timeout");
+                warn!(
+                    "{} - {} - waited {} ms for the shared logs of block {}; fetching it directly",
+                    info_log_name,
+                    IndexingEventProgressStatus::live_log(),
+                    waited.as_millis(),
+                    oldest_pending
+                );
+                cached_provider.get_logs(current_filter).await
+            }
+            TipLookup::Fallback(reason) => {
+                metrics::record_shared_tip_logs_fallback(tip_logs.network(), reason.as_label());
+                cached_provider.get_logs(current_filter).await
+            }
+        };
+    TipWindowFetch::Fetched(fetched)
+}
+
+/// Polls a provider's endpoint switch counter so the live loop can reset
+/// endpoint-specific state and suspend reorg hash validation after a failover.
+pub(crate) struct EndpointSwitchWatcher {
+    last_seen: u64,
+}
+
+impl EndpointSwitchWatcher {
+    pub(crate) fn new<P: ChainProvider + ?Sized>(provider: &P) -> Self {
+        Self { last_seen: provider.endpoint_switches() }
+    }
+
+    pub(crate) fn switched<P: ChainProvider + ?Sized>(&mut self, provider: &P) -> bool {
+        let current = provider.endpoint_switches();
+        if current == self.last_seen {
+            return false;
+        }
+        self.last_seen = current;
+        true
+    }
+}
+
+async fn handle_live_endpoint_switch(
+    log_response_to_large_to_block: &mut Option<U64>,
+    reorg_coordinator: Option<&Arc<Mutex<ReorgCoordinator>>>,
+    info_log_name: &str,
+) {
+    *log_response_to_large_to_block = None;
+    if let Some(coordinator) = reorg_coordinator {
+        coordinator.lock().await.suspend_for_endpoint_switch();
+    }
+    info!(
+        "{} - RPC endpoint switched - resetting block range state and suspending reorg window validation until the new endpoint catches up",
+        info_log_name
+    );
 }
 
 /// Handles live indexing mode, continuously checking for new blocks, ensuring they are
@@ -1098,15 +1539,22 @@ async fn live_indexing_stream(
     original_max_limit: Option<U64>,
     cancel_token: CancellationToken,
     reorg_coordinator: Option<Arc<Mutex<ReorgCoordinator>>>,
-    postgres: Option<Arc<PostgresClient>>,
-    clickhouse: Option<Arc<ClickhouseClient>>,
+    #[cfg(feature = "postgres")] postgres: Option<Arc<PostgresClient>>,
+    #[cfg(feature = "clickhouse")] clickhouse: Option<Arc<ClickhouseClient>>,
     registry: &EventCallbackRegistry,
     trace_registry: Option<&TraceCallbackRegistry>,
 ) {
     let mut last_seen_block_number = last_seen_block_number;
     let mut log_response_to_large_to_block: Option<U64> = None;
-    let mut heartbeat = HeartbeatTracker::new(Duration::from_secs(300));
+    let tip_logs = cached_provider.shared_tip_logs();
+    let mut heartbeat = HeartbeatTracker::new(cached_provider.block_poll_frequency());
+    let mut consecutive_latest_block_errors: u32 = 0;
+    let mut switch_watcher = EndpointSwitchWatcher::new(cached_provider.as_ref());
     let target_iteration_duration = Duration::from_millis(200);
+    // A window the node answered 4444 (pruned history) for is asked for again once this
+    // passes, not on every poll; head and reorg polling carry on meanwhile.
+    let mut pruned_history_retries: u32 = 0;
+    let mut pruned_history_retry_at: Option<Instant> = None;
 
     // Channel for reth-provided reorg signals (feature-gated, None for HTTP RPC).
     // The spawned task converts ChainStateNotification → ReorgInfo and sends here;
@@ -1129,16 +1577,27 @@ async fn live_indexing_stream(
     }
 
     // Local cache of recent block metadata (hash, parent_hash, timestamp).
-    // Used for: (1) cheap timestamp lookups for logs, (2) reorg detection via parent hash
-    // chain validation. 1024 entries at ~100KB memory cost and would cover worst case scenariots
-    // for rollups having long-mechanisms like Polygon 1 epoch.
+    // Used for: (1) cheap timestamp lookups for logs, (2) reorg detection via hash chain validation.
+    // 1024 entries at ~100KB memory cost and would cover worst case scenariots for rollups having
+    // long-mechanisms like Polygon 1 epoch.
     let mut block_cache: LruCache<u64, BlockMeta> = LruCache::new(NonZeroUsize::new(1024).unwrap());
 
     loop {
         let iteration_start = Instant::now();
 
-        if !is_running() || cancel_token.is_cancelled() {
+        // A closed consumer is otherwise only noticed on a send, and a window waiting on
+        // pruned history sends nothing.
+        if !is_running() || cancel_token.is_cancelled() || tx.is_closed() {
             break;
+        }
+
+        if switch_watcher.switched(cached_provider.as_ref()) {
+            handle_live_endpoint_switch(
+                &mut log_response_to_large_to_block,
+                reorg_coordinator.as_ref(),
+                info_log_name,
+            )
+            .await;
         }
 
         // Reth reorg signal — instant detection via ExEx notification.
@@ -1156,6 +1615,9 @@ async fn live_indexing_stream(
             for b in fork_block..(fork_block + reth_reorg.depth) {
                 block_cache.pop(&b);
             }
+            if let Some(tip_logs) = tip_logs.as_deref() {
+                tip_logs.invalidate_from(fork_block);
+            }
 
             // Route through coordinator for full recovery (event deletion, checkpoint
             // rewind, derived table rollback, window update) when available.
@@ -1171,7 +1633,9 @@ async fn live_indexing_stream(
                 match guard.on_exex_reorg(fork_block, last_reverted) {
                     Ok(task) => {
                         let reorg_ctx = ReorgContext {
+                            #[cfg(feature = "postgres")]
                             postgres: postgres.as_deref(),
+                            #[cfg(feature = "clickhouse")]
                             clickhouse: clickhouse.as_ref(),
                             registry: Some(registry),
                             trace_registry,
@@ -1195,14 +1659,23 @@ async fn live_indexing_stream(
                 }))
                 .await;
 
-            current_filter = current_filter.set_from_block(U64::from(fork_block));
-            last_seen_block_number = U64::from(fork_block.saturating_sub(1));
+            (current_filter, last_seen_block_number) =
+                rewind_to_fork(current_filter, last_seen_block_number, fork_block);
             continue;
         }
 
         let latest_block = cached_provider.get_latest_block().await;
+        if switch_watcher.switched(cached_provider.as_ref()) {
+            handle_live_endpoint_switch(
+                &mut log_response_to_large_to_block,
+                reorg_coordinator.as_ref(),
+                info_log_name,
+            )
+            .await;
+        }
         match latest_block {
             Ok(latest_block) => {
+                consecutive_latest_block_errors = 0;
                 if let Some(latest_block) = latest_block {
                     // Keep block cache for timestamp lookups
                     block_cache.put(
@@ -1228,15 +1701,20 @@ async fn live_indexing_stream(
                         }
                         HeartbeatAction::Stalled => {
                             warn!(
-                                "{} - {} - RPC tip has not advanced past block {} in the last 5 minutes",
+                                "{} - {} - RPC tip has not advanced past block {} in the last {} seconds",
                                 info_log_name,
                                 IndexingEventProgressStatus::live_log(),
-                                latest_tip
+                                latest_tip,
+                                heartbeat.stall_timeout().as_secs()
                             );
+                            cached_provider.flag_active_endpoint_degraded(&format!(
+                                "chain tip stalled at block {latest_tip} for {} seconds",
+                                heartbeat.stall_timeout().as_secs()
+                            ));
                         }
                     }
 
-                    // Reorg detection via coordinator (parent hash validation)
+                    // Reorg detection via coordinator (hash validation)
                     if let Some(coordinator) = reorg_coordinator.as_ref() {
                         let log_prefix = format!(
                             "{} - {}",
@@ -1244,7 +1722,9 @@ async fn live_indexing_stream(
                             IndexingEventProgressStatus::live_log()
                         );
                         let reorg_ctx = ReorgContext {
+                            #[cfg(feature = "postgres")]
                             postgres: postgres.as_deref(),
+                            #[cfg(feature = "clickhouse")]
                             clickhouse: clickhouse.as_ref(),
                             registry: Some(registry),
                             trace_registry,
@@ -1268,9 +1748,14 @@ async fn live_indexing_stream(
                         .await
                         {
                             Ok(Some(fork_point)) => {
-                                current_filter =
-                                    current_filter.set_from_block(U64::from(fork_point));
-                                last_seen_block_number = U64::from(fork_point.saturating_sub(1));
+                                if let Some(tip_logs) = tip_logs.as_deref() {
+                                    tip_logs.invalidate_from(fork_point);
+                                }
+                                (current_filter, last_seen_block_number) = rewind_to_fork(
+                                    current_filter,
+                                    last_seen_block_number,
+                                    fork_point,
+                                );
                                 continue;
                             }
                             Ok(None) => {}
@@ -1283,6 +1768,22 @@ async fn live_indexing_stream(
                                 continue;
                             }
                         }
+                    }
+
+                    // Every stream that can read the cache records the header it polled: the
+                    // first to see a block starts its shared fetch, the others compare a hash.
+                    // Networks without a coordinator observe heads too. A stream held behind
+                    // the tip by `reorg_safe_distance` never reads the cache, so it never
+                    // starts a fetch either.
+                    if let Some(tip_logs) =
+                        tip_logs.as_deref().filter(|_| reorg_safe_distance.is_zero())
+                    {
+                        tip_logs.observe_head(
+                            latest_block.header.number,
+                            latest_block.header.hash,
+                            latest_block.header.parent_hash,
+                            latest_block.header.logs_bloom,
+                        );
                     }
 
                     let latest_block_number = log_response_to_large_to_block
@@ -1345,6 +1846,13 @@ async fn live_indexing_stream(
                                     safe_block_number
                                 );
                             }
+                        } else if pruned_history_retry_at.is_some_and(|at| Instant::now() < at) {
+                            debug!(
+                                "{} - {} - Waiting to ask again for blocks from {} (pruned history)",
+                                info_log_name,
+                                IndexingEventProgressStatus::live_log(),
+                                from_block
+                            );
                         } else {
                             let contract_address = current_filter.contract_addresses().await;
 
@@ -1409,7 +1917,58 @@ async fn live_indexing_stream(
                                     current_filter
                                 );
 
-                                match cached_provider.get_logs(&current_filter).await {
+                                // A window that ends at the header this stream polled takes
+                                // its logs from the shared cache; any other window (a reduced
+                                // retry ceiling, a safe distance) keeps its own call.
+                                let fetched = match tip_logs
+                                    .as_deref()
+                                    .filter(|_| to_block == U64::from(latest_block.header.number))
+                                {
+                                    Some(tip_logs) => {
+                                        // Register, then look up, then await: no wake-up is lost.
+                                        let notified = tip_logs.notified();
+                                        tokio::pin!(notified);
+                                        notified.as_mut().enable();
+                                        match fetch_tip_window(
+                                            tip_logs,
+                                            cached_provider.as_ref(),
+                                            &current_filter,
+                                            &contract_address,
+                                            latest_block.header.hash,
+                                            info_log_name,
+                                        )
+                                        .await
+                                        {
+                                            TipWindowFetch::Fetched(fetched) => fetched,
+                                            TipWindowFetch::Wait => {
+                                                let pacing = target_iteration_duration
+                                                    .saturating_sub(iteration_start.elapsed())
+                                                    .max(Duration::from_millis(50));
+                                                tokio::select! {
+                                                    _ = &mut notified => {}
+                                                    _ = tokio::time::sleep(pacing) => {}
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    None => cached_provider.get_logs(&current_filter).await,
+                                };
+
+                                // The range was computed from the tip fetched above. A failover
+                                // during the fetch can return an empty set for blocks a lagging
+                                // replacement has not reached. Discard it and retry.
+                                if switch_watcher.switched(cached_provider.as_ref()) {
+                                    handle_live_endpoint_switch(
+                                        &mut log_response_to_large_to_block,
+                                        reorg_coordinator.as_ref(),
+                                        info_log_name,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+
+                                match fetched {
                                     Ok(logs) => {
                                         debug!(
                                             "{} - {} - Live topic_id {}, Logs: {} from {} to {}",
@@ -1453,6 +2012,9 @@ async fn live_indexing_stream(
                                             for b in min_removed_block..=to_block.to::<u64>() {
                                                 block_cache.pop(&b);
                                             }
+                                            if let Some(tip_logs) = tip_logs.as_deref() {
+                                                tip_logs.invalidate_from(min_removed_block);
+                                            }
 
                                             // Route through coordinator for full recovery when available
                                             // (event deletion, checkpoint rewind, window update).
@@ -1473,7 +2035,9 @@ async fn live_indexing_stream(
                                                 ) {
                                                     Ok(task) => {
                                                         let reorg_ctx = ReorgContext {
+                                                            #[cfg(feature = "postgres")]
                                                             postgres: postgres.as_deref(),
+                                                            #[cfg(feature = "clickhouse")]
                                                             clickhouse: clickhouse.as_ref(),
                                                             registry: Some(registry),
                                                             trace_registry,
@@ -1525,6 +2089,7 @@ async fn live_indexing_stream(
 
                                         let logs_empty = logs.is_empty();
                                         let last_log = logs.last().cloned();
+                                        let covered_to = covered_to_block(&logs, to_block);
 
                                         // Attach timestamp from cached block metadata to the logs
                                         // to prevent any further fetches.
@@ -1568,7 +2133,7 @@ async fn live_indexing_stream(
                                             .send(Ok(FetchLogsResult {
                                                 logs,
                                                 from_block,
-                                                to_block,
+                                                to_block: covered_to,
                                                 reorg: None,
                                             }))
                                             .await
@@ -1584,6 +2149,8 @@ async fn live_indexing_stream(
 
                                         // Clear any remaining references to reduce memory pressure
                                         log_response_to_large_to_block = None;
+                                        pruned_history_retries = 0;
+                                        pruned_history_retry_at = None;
 
                                         if logs_empty {
                                             current_filter = current_filter
@@ -1608,7 +2175,21 @@ async fn live_indexing_stream(
                                         }
                                     }
                                     Err(err) => {
-                                        if let Some(retry_result) = retry_with_block_range(
+                                        if let Some(message) = pruned_history_message(&err) {
+                                            let delay =
+                                                pruned_history_retry_delay(pruned_history_retries);
+                                            pruned_history_retries =
+                                                pruned_history_retries.saturating_add(1);
+                                            pruned_history_retry_at = Some(Instant::now() + delay);
+                                            log_pruned_history(
+                                                info_log_name,
+                                                IndexingEventProgressStatus::live_log(),
+                                                from_block,
+                                                to_block,
+                                                &message,
+                                                delay,
+                                            );
+                                        } else if let Some(retry_result) = retry_with_block_range(
                                             info_log_name,
                                             &err,
                                             from_block,
@@ -1655,6 +2236,12 @@ async fn live_indexing_stream(
                 }
             }
             Err(e) => {
+                consecutive_latest_block_errors = consecutive_latest_block_errors.saturating_add(1);
+                if consecutive_latest_block_errors == 3 {
+                    cached_provider.flag_active_endpoint_degraded(&format!(
+                        "get_latest_block failed {consecutive_latest_block_errors} times in a row"
+                    ));
+                }
                 error!(
                     "Error getting latest block, will try again in 1 second - err: {}",
                     e.to_string()
@@ -2002,18 +2589,66 @@ fn calculate_process_historic_log_to_block(
 mod tests {
     use super::*;
     use crate::blockclock::BlockClock;
+    use crate::event::callback_registry::EventCallbackRegistry;
+    use crate::event::config::{ContractEventProcessingConfig, EventProcessingConfig};
+    use crate::event::contract_setup::{AddressDetails, IndexingContractSetup, NetworkContract};
     use crate::event::RindexerEventFilter;
+    use crate::indexer::tip_logs::{
+        BlockLinks, BlockLogsSource, FallbackReason, SharedTipLogsSettings,
+    };
+    use crate::indexer::IndexingEventsProgressState;
+    use crate::manifest::config::Config;
+    use crate::manifest::network::AddressFiltering;
+    use crate::metrics::definitions::{
+        SHARED_TIP_LOGS_BLOCKS_TOTAL, SHARED_TIP_LOGS_FALLBACKS_TOTAL, SHARED_TIP_LOGS_SERVED_TOTAL,
+    };
     use crate::provider::mock::MockChainProvider;
-    use crate::provider::ChainProvider;
+    use crate::provider::{ChainProvider, JsonRpcCachedProvider};
     use alloy::network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, AnyTransactionReceipt};
     use alloy::primitives::Log as PrimitiveLog;
-    use alloy::primitives::{Address, Bytes, TxHash};
+    use alloy::primitives::{Address, Bloom, Bytes, LogData, TxHash};
     use alloy::rpc::types::trace::parity::LocalizedTransactionTrace;
-    use alloy::rpc::types::BlockTransactions;
-    use alloy::rpc::types::Log;
+    use alloy::rpc::types::{BlockTransactions, Log, ValueOrArray};
+    use futures::StreamExt;
+    use prometheus::CounterVec;
+    use std::collections::{HashMap, VecDeque};
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex as StdMutex};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, Notify};
     use tokio_util::sync::CancellationToken;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    /// What a node answers for blocks whose history it pruned: execution-apis code 4444,
+    /// worded the way reth words it.
+    fn pruned_history_payload(
+        requested: u64,
+        earliest_available: u64,
+    ) -> alloy::rpc::json_rpc::ErrorPayload {
+        alloy::rpc::json_rpc::ErrorPayload {
+            code: 4444,
+            message: format!(
+                "pruned history unavailable: requested {requested}, earliest available {earliest_available}"
+            )
+            .into(),
+            data: None,
+        }
+    }
+
+    fn pruned_history_error(requested: u64, earliest_available: u64) -> ProviderError {
+        ProviderError::RequestFailed(alloy::transports::RpcError::ErrorResp(
+            pruned_history_payload(requested, earliest_available),
+        ))
+    }
+
+    fn rpc_error(code: i64, message: &str) -> ProviderError {
+        ProviderError::RequestFailed(alloy::transports::RpcError::ErrorResp(
+            alloy::rpc::json_rpc::ErrorPayload {
+                code,
+                message: message.to_string().into(),
+                data: None,
+            },
+        ))
+    }
 
     #[derive(Debug)]
     struct RecordingLiveProvider {
@@ -2024,8 +2659,25 @@ mod tests {
         queried_ranges: Arc<StdMutex<Vec<(u64, u64)>>>,
         cancel_token: CancellationToken,
         fail_first_logs_request: bool,
+        fail_first_block_batch: bool,
         cancel_after_requests: usize,
         request_count: AtomicUsize,
+        // Head polls answered before `get_latest_block` fails and cancels; `None` never fails.
+        head_polls_before_failure: Option<usize>,
+        head_polls: AtomicUsize,
+        block_batch_count: Arc<AtomicUsize>,
+        // Lowest block whose logs this node still serves; `eth_getLogs` below it answers 4444.
+        history_floor: Option<u64>,
+        // How many more 4444 answers the floor gives before those blocks are served too.
+        history_floor_answers: AtomicUsize,
+        // Chain notifications (reth ExEx style) the live loop subscribes to, if any.
+        chain_notifications:
+            Option<tokio::sync::broadcast::Sender<crate::notifications::ChainStateNotification>>,
+        // Answers to `eth_getLogs`, one per request (`None` serves it normally), before the
+        // node serves every request normally.
+        scripted_logs_errors: StdMutex<VecDeque<Option<ProviderError>>>,
+        // When each `eth_getLogs` arrived, on the tokio clock (paused in most tests).
+        request_times: StdMutex<Vec<Instant>>,
     }
 
     impl RecordingLiveProvider {
@@ -2039,15 +2691,81 @@ mod tests {
                 queried_ranges,
                 cancel_token,
                 fail_first_logs_request: false,
+                fail_first_block_batch: false,
                 cancel_after_requests: 1,
                 request_count: AtomicUsize::new(0),
+                head_polls_before_failure: None,
+                head_polls: AtomicUsize::new(0),
+                block_batch_count: Arc::new(AtomicUsize::new(0)),
+                history_floor: None,
+                history_floor_answers: AtomicUsize::new(usize::MAX),
+                chain_notifications: None,
+                scripted_logs_errors: StdMutex::new(VecDeque::new()),
+                request_times: StdMutex::new(Vec::new()),
             }
+        }
+
+        /// Fails the next `eth_getLogs` requests with `errors`, in order.
+        fn with_logs_errors(self, errors: impl IntoIterator<Item = ProviderError>) -> Self {
+            self.with_logs_answers(errors.into_iter().map(Some))
+        }
+
+        /// Answers the next `eth_getLogs` requests in order: an error, or `None` to serve it.
+        fn with_logs_answers(
+            self,
+            answers: impl IntoIterator<Item = Option<ProviderError>>,
+        ) -> Self {
+            self.scripted_logs_errors
+                .lock()
+                .expect("scripted errors mutex poisoned")
+                .extend(answers);
+            self
+        }
+
+        fn request_times(&self) -> Vec<Instant> {
+            self.request_times.lock().expect("request times mutex poisoned").clone()
+        }
+
+        /// A node that has pruned history below `floor`, like a non-archive node after
+        /// history expiry.
+        fn with_history_floor(mut self, floor: u64) -> Self {
+            self.history_floor = Some(floor);
+            self
+        }
+
+        fn with_chain_notifications(
+            mut self,
+            sender: tokio::sync::broadcast::Sender<crate::notifications::ChainStateNotification>,
+        ) -> Self {
+            self.chain_notifications = Some(sender);
+            self
+        }
+
+        /// `with_history_floor` for the first `answers` requests below it, like a pool whose
+        /// later requests reach an archive backend.
+        fn with_history_floor_for(self, floor: u64, answers: usize) -> Self {
+            self.history_floor_answers.store(answers, Ordering::SeqCst);
+            self.with_history_floor(floor)
+        }
+
+        /// A provider over `inner` with its own range recorder and cancellation token.
+        fn recording(inner: MockChainProvider) -> Self {
+            Self::new(inner, Arc::new(StdMutex::new(Vec::new())), CancellationToken::new())
         }
 
         fn with_transient_first_logs_error(mut self) -> Self {
             self.fail_first_logs_request = true;
             self.cancel_after_requests = 2;
             self
+        }
+
+        fn with_head_polls(mut self, answered: usize) -> Self {
+            self.head_polls_before_failure = Some(answered);
+            self
+        }
+
+        fn ranges(&self) -> Vec<(u64, u64)> {
+            self.queried_ranges.lock().expect("recorded ranges mutex poisoned").clone()
         }
     }
 
@@ -2065,10 +2783,19 @@ mod tests {
             &self,
         ) -> Option<tokio::sync::broadcast::Sender<crate::notifications::ChainStateNotification>>
         {
-            self.inner.chain_state_notification()
+            self.chain_notifications.clone().or_else(|| self.inner.chain_state_notification())
+        }
+
+        fn shared_tip_logs(&self) -> Option<Arc<SharedTipLogs>> {
+            self.inner.shared_tip_logs()
         }
 
         async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError> {
+            let polls = self.head_polls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.head_polls_before_failure.is_some_and(|answered| polls > answered) {
+                self.cancel_token.cancel();
+                return Err(ProviderError::CustomError("head unavailable".to_string()));
+            }
             self.inner.get_latest_block().await
         }
 
@@ -2084,6 +2811,7 @@ mod tests {
                 .lock()
                 .expect("recorded ranges mutex poisoned")
                 .push((event_filter.from_block().to::<u64>(), event_filter.to_block().to::<u64>()));
+            self.request_times.lock().expect("request times mutex poisoned").push(Instant::now());
 
             let request_count = self.request_count.fetch_add(1, Ordering::SeqCst) + 1;
             if request_count >= self.cancel_after_requests {
@@ -2097,6 +2825,29 @@ mod tests {
                 ));
             }
 
+            let scripted = self
+                .scripted_logs_errors
+                .lock()
+                .expect("scripted errors mutex poisoned")
+                .pop_front();
+            if let Some(Some(error)) = scripted {
+                return Err(error);
+            }
+
+            let from_block = event_filter.from_block().to::<u64>();
+            if let Some(floor) = self.history_floor.filter(|floor| from_block < *floor) {
+                // `fetch_update` is deprecated from Rust 1.99 and `try_update` is missing before
+                // it; same as `task_tracker::indexing_event_processed`.
+                #[allow(deprecated)]
+                let pruned = self
+                    .history_floor_answers
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                    .is_ok();
+                if pruned {
+                    return Err(pruned_history_error(from_block, floor));
+                }
+            }
+
             self.inner.get_logs(event_filter).await
         }
 
@@ -2105,6 +2856,12 @@ mod tests {
             block_numbers: &[U64],
             include_txs: bool,
         ) -> Result<Vec<AnyRpcBlock>, ProviderError> {
+            let block_call = self.block_batch_count.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first_block_batch && block_call == 0 {
+                return Err(ProviderError::CustomError(
+                    "transient timestamp block RPC failure".to_string(),
+                ));
+            }
             self.inner.get_block_by_number_batch(block_numbers, include_txs).await
         }
 
@@ -2221,6 +2978,134 @@ mod tests {
         }
     }
 
+    fn make_log_at_block_with_index(block_number: u64, log_index: u64) -> Log {
+        let mut log = make_log_at_block(block_number);
+        log.log_index = Some(log_index);
+        log
+    }
+
+    fn make_address_filter() -> RindexerEventFilter {
+        RindexerEventFilter::new_address_filter(
+            &B256::ZERO,
+            "TestEvent",
+            &AddressDetails {
+                address: ValueOrArray::Array(vec![
+                    Address::from([1u8; 20]),
+                    Address::from([2u8; 20]),
+                ]),
+                indexed_filters: None,
+            },
+            U64::from(100),
+            U64::from(500),
+        )
+        .unwrap()
+    }
+
+    async fn make_parallel_worker_config(
+        provider: Arc<JsonRpcCachedProvider>,
+    ) -> Arc<EventProcessingConfig> {
+        let network_contract = Arc::new(NetworkContract {
+            id: "test-network-contract".to_string(),
+            network: "test".to_string(),
+            indexing_contract_setup: IndexingContractSetup::Address(AddressDetails {
+                address: ValueOrArray::Array(vec![
+                    Address::from([1u8; 20]),
+                    Address::from([2u8; 20]),
+                ]),
+                indexed_filters: None,
+            }),
+            cached_provider: provider.clone(),
+            block_clock: BlockClock::new(None, None, provider),
+            decoder: Arc::new(|_, _| Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>),
+            start_block: Some(U64::from(100)),
+            end_block: Some(U64::from(500)),
+            disable_logs_bloom_checks: false,
+        });
+
+        Arc::new(EventProcessingConfig::ContractEventProcessing(ContractEventProcessingConfig {
+            id: "test-event".to_string(),
+            project_path: PathBuf::new(),
+            indexer_name: "test-indexer".to_string(),
+            contract_name: "test-contract".to_string(),
+            topic_id: B256::ZERO,
+            event_name: "TestEvent".to_string(),
+            config: Config::default(),
+            network_contract,
+            timestamps: false,
+            start_block: U64::from(100),
+            end_block: U64::from(500),
+            registry: Arc::new(EventCallbackRegistry::new()),
+            progress: IndexingEventsProgressState::monitor(&[], &[], None).await,
+            postgres: None,
+            clickhouse: None,
+            csv_details: None,
+            stream_last_synced_block_file_path: None,
+            index_event_in_order: false,
+            live_indexing: false,
+            indexing_distance_from_head: U64::ZERO,
+            cancel_token: CancellationToken::new(),
+            tables: Arc::new(vec![]),
+            reorg_sender: None,
+            streams_clients: Arc::new(None),
+            contract_abi: None,
+            providers: Arc::new(HashMap::new()),
+            constants: Arc::new(HashMap::new()),
+            multicall_addresses: Arc::new(HashMap::new()),
+        }))
+    }
+
+    async fn make_live_timestamp_config(
+        provider: Arc<dyn ChainProvider>,
+        block_clock_provider: Arc<dyn ChainProvider>,
+        cancel_token: CancellationToken,
+    ) -> Arc<EventProcessingConfig> {
+        let network_contract = Arc::new(NetworkContract {
+            id: "live-timestamp-test-network-contract".to_string(),
+            network: "test".to_string(),
+            indexing_contract_setup: IndexingContractSetup::Address(AddressDetails {
+                address: ValueOrArray::Array(vec![Address::ZERO]),
+                indexed_filters: None,
+            }),
+            cached_provider: provider,
+            block_clock: BlockClock::new(None, None, block_clock_provider),
+            decoder: Arc::new(|_, _| Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>),
+            start_block: Some(U64::from(100)),
+            end_block: Some(U64::from(110)),
+            disable_logs_bloom_checks: false,
+        });
+
+        Arc::new(EventProcessingConfig::ContractEventProcessing(ContractEventProcessingConfig {
+            id: "live-timestamp-test-event".to_string(),
+            project_path: PathBuf::new(),
+            indexer_name: "test-indexer".to_string(),
+            contract_name: "test-contract".to_string(),
+            topic_id: B256::ZERO,
+            event_name: "TestEvent".to_string(),
+            config: Config { buffer: Some(1), ..Config::default() },
+            network_contract,
+            timestamps: true,
+            start_block: U64::from(100),
+            end_block: U64::from(110),
+            registry: Arc::new(EventCallbackRegistry::new()),
+            progress: IndexingEventsProgressState::monitor(&[], &[], None).await,
+            postgres: None,
+            clickhouse: None,
+            csv_details: None,
+            stream_last_synced_block_file_path: None,
+            index_event_in_order: false,
+            live_indexing: true,
+            indexing_distance_from_head: U64::ZERO,
+            cancel_token,
+            tables: Arc::new(vec![]),
+            reorg_sender: None,
+            streams_clients: Arc::new(None),
+            contract_abi: None,
+            providers: Arc::new(HashMap::new()),
+            constants: Arc::new(HashMap::new()),
+            multicall_addresses: Arc::new(HashMap::new()),
+        }))
+    }
+
     fn make_block(number: u64) -> AnyRpcBlock {
         AnyRpcBlock::new(
             alloy::rpc::types::Block::new(
@@ -2283,6 +3168,289 @@ mod tests {
         let result = result.expect("should return next range");
         // Next from_block should be last_log.block_number + 1 = 176
         assert_eq!(result.next.from_block(), U64::from(176));
+    }
+
+    #[tokio::test]
+    async fn historic_batch_with_logs_reports_only_through_its_last_log_block() {
+        // The stream fetches 176..=200 again, so the batch must not report 200 as indexed:
+        // progress (and BlockIndexingCompleted) would claim blocks whose logs may still come.
+        let logs = vec![make_log_at_block(150), make_log_at_block(175)];
+        let mock = MockChainProvider::new(1).with_logs(logs);
+        let (tx, mut rx) = mpsc::channel(4);
+        let filter = RindexerEventFilter::empty_for_test()
+            .set_from_block(U64::from(100))
+            .set_to_block(U64::from(200));
+
+        let result = fetch_historic_logs_stream(
+            false,
+            BlockClock::new(None, None, Arc::new(MockChainProvider::new(1))),
+            &mock,
+            &tx,
+            &B256::ZERO,
+            filter,
+            None,
+            U64::from(500),
+            "test",
+        )
+        .await
+        .expect("should return next range");
+
+        let batch = rx.recv().await.expect("a dispatched batch").expect("a successful batch");
+        assert_eq!((batch.from_block, batch.to_block), (U64::from(100), U64::from(175)));
+        assert_eq!(result.next.from_block(), batch.to_block + U64::from(1));
+    }
+
+    #[tokio::test]
+    async fn historic_address_chunk_merge_advances_past_highest_log() {
+        let (provider, asserter) = JsonRpcCachedProvider::mock_with_asserter_and_address_filtering(
+            1,
+            AddressFiltering::MaxAddressPerGetLogsRequest(1),
+        );
+        asserter.push_success(&vec![
+            make_log_at_block_with_index(100, 0),
+            make_log_at_block_with_index(500, 1),
+        ]);
+        asserter.push_success(&vec![make_log_at_block_with_index(200, 0)]);
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let result = fetch_historic_logs_stream(
+            false,
+            BlockClock::new(None, None, Arc::new(MockChainProvider::new(1))),
+            provider.as_ref(),
+            &tx,
+            &B256::ZERO,
+            make_address_filter(),
+            None,
+            U64::from(500),
+            "test",
+        )
+        .await
+        .expect("historic fetch should return its next filter");
+
+        let fetched = rx
+            .recv()
+            .await
+            .expect("historic fetch should dispatch its result")
+            .expect("historic fetch should dispatch successful logs");
+        let positions = fetched
+            .logs
+            .iter()
+            .map(|log| (log.block_number.unwrap(), log.log_index.unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(positions, vec![(100, 0), (200, 0), (500, 1)]);
+        assert_eq!(result.next.from_block(), U64::from(501));
+    }
+
+    #[tokio::test]
+    async fn parallel_worker_address_chunk_merge_preserves_log_order() {
+        let (provider, asserter) = JsonRpcCachedProvider::mock_with_asserter_and_address_filtering(
+            1,
+            AddressFiltering::MaxAddressPerGetLogsRequest(1),
+        );
+        asserter.push_success(&vec![
+            make_log_at_block_with_index(100, 0),
+            make_log_at_block_with_index(500, 1),
+        ]);
+        asserter.push_success(&vec![make_log_at_block_with_index(200, 0)]);
+
+        let config = make_parallel_worker_config(provider).await;
+        let (tx, mut rx) = mpsc::channel(4);
+        parallel_worker(
+            config,
+            WorkerState {
+                sequence_id: 0,
+                filter: make_address_filter(),
+                max_block_range_limitation: None,
+                original_max_limit: None,
+            },
+            tx,
+            CancellationToken::new(),
+            Arc::new(AdaptiveConcurrency::new(1, 1, 1)),
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(Notify::new()),
+        )
+        .await;
+
+        let batch = rx.recv().await.expect("parallel worker should send a final batch");
+        assert!(batch.is_final);
+        let fetched = batch
+            .results
+            .into_iter()
+            .next()
+            .expect("parallel worker should return a result")
+            .expect("parallel worker should fetch logs");
+        let positions = fetched
+            .logs
+            .iter()
+            .map(|log| (log.block_number.unwrap(), log.log_index.unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(positions, vec![(100, 0), (200, 0), (500, 1)]);
+    }
+
+    #[tokio::test]
+    async fn historic_timestamp_omissions_retry_then_stop_at_minimum_range() {
+        for omissions in 1..=3 {
+            let mut batches = vec![vec![]; omissions];
+            if omissions < 3 {
+                let mut block = make_block(100);
+                block.header.inner.timestamp = 2000;
+                batches.push(vec![block]);
+            }
+            let mut provider = RecordingLiveProvider::recording(
+                MockChainProvider::new(1)
+                    .with_logs(vec![make_log_at_block(100)])
+                    .with_block_batches(batches),
+            );
+            provider.cancel_after_requests = usize::MAX;
+            let block_batch_count = Arc::clone(&provider.block_batch_count);
+            let cancel_token = provider.cancel_token.clone();
+            let provider = Arc::new(provider);
+            let mut config =
+                make_live_timestamp_config(provider.clone(), provider, cancel_token.clone()).await;
+            if let EventProcessingConfig::ContractEventProcessing(contract_config) =
+                Arc::get_mut(&mut config).unwrap()
+            {
+                contract_config.live_indexing = false;
+                contract_config.end_block = U64::from(100);
+                Arc::get_mut(&mut contract_config.network_contract).unwrap().end_block =
+                    Some(U64::from(100));
+            }
+
+            let started = Instant::now();
+            let mut stream = fetch_logs_stream(config, false, None, None);
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("timestamp retries should be bounded")
+                .expect("the historical stream should report its result");
+            if omissions < 3 {
+                let fetched = first.expect("temporary null blocks should be retried");
+                assert_eq!(fetched.logs.len(), 1);
+                assert_eq!(fetched.logs[0].block_number, Some(100));
+                assert_eq!(fetched.logs[0].block_timestamp, Some(2000));
+            } else {
+                let error = first.err().expect("persistent null blocks should end the stream");
+                assert!(error
+                    .downcast_ref::<crate::blockclock::BlockClockError>()
+                    .is_some_and(|error| error.is_missing_block_in_range()));
+            }
+            let attempts = (omissions + 1).min(3);
+            assert_eq!(block_batch_count.load(Ordering::SeqCst), attempts);
+            assert!(started.elapsed() >= Duration::from_millis(100 * (attempts - 1) as u64));
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(2), stream.next()).await,
+                Ok(None)
+            ));
+            cancel_token.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn historic_timestamp_failure_stops_before_live_handoff() {
+        let queried_ranges = Arc::new(StdMutex::new(Vec::new()));
+        let cancel_token = CancellationToken::new();
+        let mut cached_provider = RecordingLiveProvider::new(
+            MockChainProvider::new(1)
+                .with_logs(vec![make_log_at_block(100)])
+                .with_blocks(vec![make_block(111)]),
+            queried_ranges.clone(),
+            cancel_token.clone(),
+        );
+        cached_provider.cancel_after_requests = usize::MAX;
+        let cached_provider: Arc<dyn ChainProvider> = Arc::new(cached_provider);
+        let config = make_live_timestamp_config(
+            cached_provider,
+            Arc::new(MockChainProvider::new(1)),
+            cancel_token.clone(),
+        )
+        .await;
+        let mut stream = fetch_logs_stream(config, false, None, None);
+
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+        let error_message = match first {
+            Ok(Some(Err(error))) => Some(error.to_string()),
+            _ => None,
+        };
+        let second = tokio::time::timeout(Duration::from_millis(250), stream.next()).await;
+        let second_is_eof = matches!(second, Ok(None));
+        let queried_ranges = queried_ranges.lock().unwrap().clone();
+        let was_cancelled = cancel_token.is_cancelled();
+        cancel_token.cancel();
+
+        assert!(
+            error_message.as_deref().is_some_and(|message| message.contains("missing block 100")),
+            "the terminal historical timestamp error should be reported: {error_message:?}"
+        );
+        assert!(second_is_eof, "a failed historical range must not start a live fetch");
+        assert!(!was_cancelled, "the test must not cancel the producer before its live handoff");
+        assert_eq!(
+            queried_ranges,
+            vec![(100, 110), (100, 105), (100, 102)],
+            "timestamp retry should shrink until the minimum range, then stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn historic_timestamp_provider_error_retries_at_minimum_range() {
+        let queried_ranges = Arc::new(StdMutex::new(Vec::new()));
+        let cancel_token = CancellationToken::new();
+        let mut provider = RecordingLiveProvider::new(
+            MockChainProvider::new(1)
+                .with_logs(vec![make_log_at_block(100)])
+                .with_blocks(vec![make_block(100)]),
+            queried_ranges.clone(),
+            cancel_token.clone(),
+        );
+        provider.fail_first_block_batch = true;
+        provider.cancel_after_requests = usize::MAX;
+        let block_batch_count = Arc::clone(&provider.block_batch_count);
+        let provider = Arc::new(provider);
+        let block_clock = BlockClock::new(None, Some(1.0), provider.clone());
+        let (tx, mut rx) = mpsc::channel(4);
+        let filter = RindexerEventFilter::empty_for_test()
+            .set_from_block(U64::from(100))
+            .set_to_block(U64::from(102));
+
+        let first = fetch_historic_logs_stream(
+            true,
+            block_clock.clone(),
+            provider.as_ref(),
+            &tx,
+            &B256::ZERO,
+            filter,
+            None,
+            U64::from(102),
+            "test",
+        )
+        .await
+        .expect("the one-shot block RPC error should leave a retryable range");
+        assert_eq!(first.next.from_block(), U64::from(100));
+        assert_eq!(first.next.to_block(), U64::from(102));
+        assert!(rx.try_recv().is_err(), "the failed timestamp attempt must not dispatch logs");
+
+        let retry = fetch_historic_logs_stream(
+            true,
+            block_clock,
+            provider.as_ref(),
+            &tx,
+            &B256::ZERO,
+            first.next,
+            None,
+            U64::from(102),
+            "test",
+        )
+        .await
+        .expect("the timestamp retry should advance after the provider recovers");
+        let fetched = rx
+            .try_recv()
+            .expect("the successful retry should dispatch its logs")
+            .expect("the retry should dispatch a successful result");
+
+        assert_eq!(fetched.logs.len(), 1);
+        assert_eq!(fetched.logs[0].block_timestamp, Some(0));
+        assert_eq!(retry.next.from_block(), U64::from(101));
+        assert_eq!(block_batch_count.load(Ordering::SeqCst), 2);
+        assert_eq!(queried_ranges.lock().unwrap().as_slice(), &[(100, 102), (100, 102)]);
+        cancel_token.cancel();
     }
 
     #[tokio::test]
@@ -2447,7 +3615,9 @@ mod tests {
             Some(configured_max_block_range),
             cancel_token,
             None,
+            #[cfg(feature = "postgres")]
             None,
+            #[cfg(feature = "clickhouse")]
             None,
             &EventCallbackRegistry::default(),
             None,
@@ -2500,7 +3670,9 @@ mod tests {
                 Some(U64::from(500)),
                 cancel_token,
                 None,
+                #[cfg(feature = "postgres")]
                 None,
+                #[cfg(feature = "clickhouse")]
                 None,
                 &EventCallbackRegistry::default(),
                 None,
@@ -2515,6 +3687,758 @@ mod tests {
             &[(600, 603), (600, 601)],
             "the transient head error should retry the reduced range even when its cap equals last_seen_block_number",
         );
+    }
+
+    // --- shared tip logs: live-loop tests ---
+
+    type TipAnswer = (Duration, Result<Vec<Log>, String>);
+
+    /// Scripted unfiltered answers per block for the shared fetcher. An exhausted queue repeats
+    /// its last answer; a block with no script never answers, so the fetcher's per-call timeout
+    /// is what ends each of its attempts. An unscripted header is not found.
+    #[derive(Debug, Default)]
+    struct ScriptedTipSource {
+        answers: StdMutex<HashMap<u64, VecDeque<TipAnswer>>>,
+        calls: StdMutex<Vec<u64>>,
+        headers: StdMutex<HashMap<B256, BlockLinks>>,
+    }
+
+    impl ScriptedTipSource {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn script(&self, block: u64, answers: Vec<TipAnswer>) {
+            self.answers.lock().expect("script mutex").insert(block, answers.into());
+        }
+
+        fn calls(&self) -> Vec<u64> {
+            self.calls.lock().expect("calls mutex").clone()
+        }
+
+        /// Block `number` as `hash_of` chains it, with a busy bloom.
+        fn script_header(&self, number: u64) {
+            let links = BlockLinks {
+                number,
+                parent_hash: hash_of(number - 1),
+                logs_bloom: Bloom::repeat_byte(0xff),
+            };
+            self.headers.lock().expect("headers mutex").insert(hash_of(number), links);
+        }
+
+        fn next_answer(&self, block: u64) -> Option<TipAnswer> {
+            let mut answers = self.answers.lock().expect("script mutex");
+            let queue = answers.get_mut(&block)?;
+            if queue.len() > 1 {
+                queue.pop_front()
+            } else {
+                queue.front().cloned()
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlockLogsSource for ScriptedTipSource {
+        async fn block_logs(&self, block: u64) -> Result<Vec<Log>, ProviderError> {
+            self.calls.lock().expect("calls mutex").push(block);
+            let Some((delay, answer)) = self.next_answer(block) else {
+                return std::future::pending().await;
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            answer.map_err(ProviderError::CustomError)
+        }
+
+        async fn block_header(&self, hash: B256) -> Result<Option<BlockLinks>, ProviderError> {
+            Ok(self.headers.lock().expect("headers mutex").get(&hash).copied())
+        }
+    }
+
+    /// Captures WARN lines; the test runtime is current-thread, so the live loop logs through it.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<StdMutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+            Self::install_at(tracing::Level::WARN)
+        }
+
+        /// Captures lines at `level` and above.
+        fn install_at(level: tracing::Level) -> (Self, tracing::subscriber::DefaultGuard) {
+            let captured = Self::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(captured.clone())
+                .with_ansi(false)
+                .with_max_level(level)
+                .finish();
+            (captured, tracing::subscriber::set_default(subscriber))
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log mutex")).into_owned()
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedLogs;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log mutex").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const TIP: u64 = 603;
+
+    /// Block hashes chained by number: block `n` names `hash_of(n - 1)` as its parent.
+    fn hash_of(number: u64) -> B256 {
+        B256::repeat_byte(number as u8)
+    }
+
+    fn tip_hash() -> B256 {
+        hash_of(TIP)
+    }
+
+    fn stream_address() -> Address {
+        Address::repeat_byte(0xaa)
+    }
+
+    fn stream_topic() -> B256 {
+        B256::repeat_byte(0x70)
+    }
+
+    fn tip_block(number: u64, hash: B256, logs_bloom: Bloom) -> AnyRpcBlock {
+        let parent_hash = hash_of(number - 1);
+        AnyRpcBlock::new(
+            alloy::rpc::types::Block::new(
+                AnyRpcHeader::from_sealed(
+                    AnyHeader { number, parent_hash, logs_bloom, ..Default::default() }.seal(hash),
+                ),
+                BlockTransactions::Full(vec![]),
+            )
+            .into(),
+        )
+    }
+
+    /// The tip as a busy chain serves it: a saturated bloom, positive for every stream.
+    fn busy_tip() -> AnyRpcBlock {
+        tip_block(TIP, tip_hash(), Bloom::repeat_byte(0xff))
+    }
+
+    fn log_at(block: u64, block_hash: B256, address: Address, topic0: B256, index: u64) -> Log {
+        Log {
+            inner: PrimitiveLog {
+                address,
+                data: LogData::new_unchecked(vec![topic0], Bytes::new()),
+            },
+            block_hash: Some(block_hash),
+            block_number: Some(block),
+            block_timestamp: None,
+            transaction_hash: None,
+            transaction_index: None,
+            log_index: Some(index),
+            removed: false,
+        }
+    }
+
+    /// A log of the stream's address and topic in the tip block.
+    fn tip_log(index: u64) -> Log {
+        log_at(TIP, tip_hash(), stream_address(), stream_topic(), index)
+    }
+
+    /// The live loop stamps served logs with the cached header timestamp (0 for test headers).
+    fn stamped(mut log: Log) -> Log {
+        log.block_timestamp = Some(0);
+        log
+    }
+
+    fn block_and_index(logs: &[Log]) -> Vec<(Option<u64>, Option<u64>)> {
+        logs.iter().map(|log| (log.block_number, log.log_index)).collect()
+    }
+
+    fn stream_filter(from_block: u64) -> RindexerEventFilter {
+        RindexerEventFilter::new_address_filter(
+            &stream_topic(),
+            "Ev",
+            &AddressDetails {
+                address: ValueOrArray::Value(stream_address()),
+                indexed_filters: None,
+            },
+            U64::from(from_block),
+            U64::from(from_block),
+        )
+        .expect("an address filter")
+    }
+
+    fn settings() -> SharedTipLogsSettings {
+        SharedTipLogsSettings {
+            empty_retry_deadline_ms: 7000,
+            cache_blocks: 32,
+            bloom_trusted: true,
+        }
+    }
+
+    fn counter(series: &CounterVec, labels: &[&str]) -> f64 {
+        series.with_label_values(labels).get()
+    }
+
+    const SERVED_MODES: [&str; 3] = ["tip", "window", "prefix_rpc_plus_tip"];
+    const FALLBACK_REASONS: [&str; 5] =
+        ["gave_up", "error", "hash_mismatch", "wait_timeout", "not_scheduled"];
+
+    /// Runs `live_indexing_stream` without a reorg coordinator until its first batch, which is
+    /// returned with the instant it arrived; the batch cancels the loop.
+    async fn first_live_batch(
+        provider: &Arc<RecordingLiveProvider>,
+        filter: RindexerEventFilter,
+        last_seen_block: u64,
+        disable_logs_bloom_checks: bool,
+        network: &str,
+    ) -> (FetchLogsResult, Instant) {
+        first_live_batch_at(
+            provider,
+            filter,
+            last_seen_block,
+            disable_logs_bloom_checks,
+            network,
+            0,
+        )
+        .await
+    }
+
+    /// `first_live_batch` with an explicit `reorg_safe_distance`.
+    async fn first_live_batch_at(
+        provider: &Arc<RecordingLiveProvider>,
+        filter: RindexerEventFilter,
+        last_seen_block: u64,
+        disable_logs_bloom_checks: bool,
+        network: &str,
+        reorg_safe_distance: u64,
+    ) -> (FetchLogsResult, Instant) {
+        first_live_batch_where(
+            provider,
+            filter,
+            last_seen_block,
+            disable_logs_bloom_checks,
+            network,
+            reorg_safe_distance,
+            |_| true,
+        )
+        .await
+    }
+
+    /// Runs `live_indexing_stream` until the first batch `accept` takes, skipping the others.
+    async fn first_live_batch_where(
+        provider: &Arc<RecordingLiveProvider>,
+        filter: RindexerEventFilter,
+        last_seen_block: u64,
+        disable_logs_bloom_checks: bool,
+        network: &str,
+        reorg_safe_distance: u64,
+        accept: impl Fn(&FetchLogsResult) -> bool,
+    ) -> (FetchLogsResult, Instant) {
+        let reorg_safe_distance = U64::from(reorg_safe_distance);
+        let block_clock = BlockClock::new(None, None, provider.clone());
+        let cancel_token = provider.cancel_token.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        let topic_id = filter.event_signature();
+        let registry = EventCallbackRegistry::default();
+        let stream = live_indexing_stream(
+            false,
+            block_clock,
+            provider.clone(),
+            &tx,
+            U64::from(last_seen_block),
+            &topic_id,
+            &reorg_safe_distance,
+            filter,
+            "test",
+            network,
+            disable_logs_bloom_checks,
+            None,
+            cancel_token.clone(),
+            None,
+            #[cfg(feature = "postgres")]
+            None,
+            #[cfg(feature = "clickhouse")]
+            None,
+            &registry,
+            None,
+        );
+        let first_batch = async {
+            loop {
+                let batch = rx.recv().await.expect("the live loop sends a batch");
+                let batch = batch.expect("a batch rather than an error");
+                if accept(&batch) {
+                    cancel_token.cancel();
+                    break (batch, Instant::now());
+                }
+            }
+        };
+        let (_, batch) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(stream, first_batch)
+        })
+        .await
+        .expect("the live loop stops after its first batch");
+        batch
+    }
+
+    /// Runs the live loop over a HyperSync-wrapped RPC provider with the shared tip cache on,
+    /// where the cache and HyperSync answer the tip with different logs, and returns the first
+    /// batch delivered.
+    #[cfg(feature = "hypersync")]
+    async fn first_tip_batch_behind_hypersync(
+        realtime: bool,
+        network: &str,
+    ) -> (Vec<Log>, Arc<ScriptedTipSource>) {
+        let source = ScriptedTipSource::new();
+        source.script(TIP, vec![(Duration::ZERO, Ok(vec![tip_log(7)]))]);
+        let tip_logs = SharedTipLogs::new(network, source.clone(), settings());
+        let (rpc, asserter) = JsonRpcCachedProvider::mock_with_shared_tip_logs(1, tip_logs);
+        asserter.push_success(&busy_tip());
+
+        let mut provider =
+            crate::hypersync::test_support::realtime_provider_serving(rpc, &tip_log(0));
+        if !realtime {
+            provider.disable_head_serving();
+        }
+        let provider: Arc<dyn ChainProvider> = Arc::new(provider);
+
+        let filter = stream_filter(TIP);
+        let topic_id = filter.event_signature();
+        let reorg_safe_distance = U64::ZERO;
+        let cancel_token = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let registry = EventCallbackRegistry::default();
+        let stream = live_indexing_stream(
+            false,
+            BlockClock::new(None, None, provider.clone()),
+            provider.clone(),
+            &tx,
+            U64::from(TIP - 1),
+            &topic_id,
+            &reorg_safe_distance,
+            filter,
+            "test",
+            network,
+            false,
+            None,
+            cancel_token.clone(),
+            None,
+            #[cfg(feature = "postgres")]
+            None,
+            #[cfg(feature = "clickhouse")]
+            None,
+            &registry,
+            None,
+        );
+        let first_batch = async {
+            let batch = rx.recv().await.expect("the live loop sends a batch");
+            cancel_token.cancel();
+            batch.expect("a batch rather than an error").logs
+        };
+        let (_, logs) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(stream, first_batch)
+        })
+        .await
+        .expect("the live loop stops after its first batch");
+
+        (logs, source)
+    }
+
+    /// `hypersync.for: realtime` must supply live tips itself: the default shared tip cache
+    /// reads from the RPC node and would bypass HyperSync.
+    #[cfg(feature = "hypersync")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn realtime_hypersync_supplies_the_live_tip_with_shared_tip_logs_enabled() {
+        let (logs, rpc_source) = first_tip_batch_behind_hypersync(true, "hypersync-rt").await;
+
+        assert_eq!(block_and_index(&logs), vec![(Some(TIP), Some(0))], "the HyperSync log");
+        assert!(rpc_source.calls().is_empty(), "the shared RPC fetch must not run");
+    }
+
+    /// With `for: backfill` live tips keep coming from the shared RPC fetch.
+    #[cfg(feature = "hypersync")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn backfill_hypersync_keeps_the_shared_tip_logs() {
+        let (logs, rpc_source) = first_tip_batch_behind_hypersync(false, "hypersync-bf").await;
+
+        assert_eq!(block_and_index(&logs), vec![(Some(TIP), Some(7))], "the shared RPC log");
+        assert_eq!(rpc_source.calls(), vec![TIP]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_tip_window_is_served_from_shared_cache() {
+        let net = "live-tip-served";
+        let source = ScriptedTipSource::new();
+        let wanted = tip_log(0);
+        let other_address = log_at(TIP, tip_hash(), Address::repeat_byte(0xbb), stream_topic(), 1);
+        let other_topic = log_at(TIP, tip_hash(), stream_address(), B256::repeat_byte(0x71), 2);
+        source.script(
+            TIP,
+            vec![(Duration::ZERO, Ok(vec![wanted.clone(), other_address, other_topic]))],
+        );
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1).with_blocks(vec![busy_tip()]).with_shared_tip_logs(tip_logs),
+        ));
+
+        let (batch, _) =
+            first_live_batch(&provider, stream_filter(TIP), TIP - 1, false, "test").await;
+
+        assert_eq!((batch.from_block, batch.to_block), (U64::from(TIP), U64::from(TIP)));
+        assert_eq!(batch.logs, vec![stamped(wanted)], "exactly the stream's logs");
+        assert!(provider.ranges().is_empty(), "no per-stream eth_getLogs");
+        assert_eq!(source.calls(), vec![TIP], "one unfiltered call for the block");
+        assert_eq!(counter(&SHARED_TIP_LOGS_SERVED_TOTAL, &[net, "tip"]), 1.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_tip_window_wakes_on_ready_not_on_pacing() {
+        let net = "live-tip-wakes";
+        let source = ScriptedTipSource::new();
+        source.script(
+            TIP,
+            vec![(Duration::ZERO, Ok(vec![])), (Duration::ZERO, Ok(vec![tip_log(0)]))],
+        );
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1).with_blocks(vec![busy_tip()]).with_shared_tip_logs(tip_logs),
+        ));
+        let start = Instant::now();
+
+        let (batch, sent_at) =
+            first_live_batch(&provider, stream_filter(TIP), TIP - 1, false, "test").await;
+
+        assert_eq!(
+            sent_at - start,
+            Duration::from_millis(250),
+            "sent at the Ready transition (one 250 ms empty retry), not at a 200 ms pacing tick"
+        );
+        assert_eq!(batch.logs, vec![stamped(tip_log(0))]);
+        assert!(provider.ranges().is_empty());
+        assert_eq!(source.calls(), vec![TIP, TIP]);
+        assert_eq!(counter(&SHARED_TIP_LOGS_BLOCKS_TOTAL, &[net, "ready"]), 1.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_tip_window_falls_back_after_gave_up() {
+        let net = "live-tip-gave-up";
+        let source = ScriptedTipSource::new();
+        source.script(TIP, vec![(Duration::ZERO, Ok(vec![]))]);
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1)
+                .with_blocks(vec![busy_tip()])
+                .with_logs(vec![tip_log(0)])
+                .with_shared_tip_logs(tip_logs),
+        ));
+        let start = Instant::now();
+
+        let (batch, sent_at) =
+            first_live_batch(&provider, stream_filter(TIP), TIP - 1, false, "test").await;
+
+        assert_eq!(sent_at - start, Duration::from_secs(7), "after the fetcher's budget");
+        assert_eq!(provider.ranges(), vec![(TIP, TIP)], "exactly one own eth_getLogs");
+        assert_eq!(batch.logs, vec![stamped(tip_log(0))], "the own call served the stream");
+        assert_eq!(source.calls().len(), 8);
+        assert_eq!(counter(&SHARED_TIP_LOGS_BLOCKS_TOTAL, &[net, "gave_up"]), 1.0);
+        assert_eq!(counter(&SHARED_TIP_LOGS_FALLBACKS_TOTAL, &[net, "gave_up"]), 1.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_wait_budget_expires_when_fetcher_is_stuck() {
+        let net = "live-tip-wait-timeout";
+        let (logs, _guard) = CapturedLogs::install();
+        let source = ScriptedTipSource::new();
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        // Nothing is scripted, so no block ever answers. Four earlier heads hold every fetch
+        // permit until their budgets end at 10.25 s, the tip's own task starts only then, and
+        // the stream's 13 s wait budget, which runs from the tip's first observation, ends first.
+        for number in TIP - 4..TIP {
+            tip_logs.observe_head(
+                number,
+                hash_of(number),
+                hash_of(number - 1),
+                Bloom::repeat_byte(0xff),
+            );
+        }
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1)
+                .with_blocks(vec![busy_tip()])
+                .with_logs(vec![tip_log(0)])
+                .with_shared_tip_logs(tip_logs),
+        ));
+        let start = Instant::now();
+
+        let (batch, sent_at) =
+            first_live_batch(&provider, stream_filter(TIP), TIP - 1, false, "test").await;
+
+        let waited = sent_at - start;
+        assert!(
+            waited >= Duration::from_secs(13) && waited < Duration::from_millis(13_250),
+            "fell back at first_seen + 13 s, within one pacing tick: {waited:?}"
+        );
+        assert_eq!(provider.ranges(), vec![(TIP, TIP)]);
+        assert_eq!(batch.logs, vec![stamped(tip_log(0))]);
+        assert_eq!(counter(&SHARED_TIP_LOGS_FALLBACKS_TOTAL, &[net, "wait_timeout"]), 1.0);
+        let text = logs.text();
+        assert_eq!(text.matches("waited").count(), 1, "one WARN: {text}");
+        assert!(
+            text.contains("WARN") && text.contains("block 603"),
+            "the WARN names the block: {text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_multi_block_window_uses_rpc_prefix_plus_cached_tip() {
+        let net = "live-tip-prefix";
+        let source = ScriptedTipSource::new();
+        // The fetcher sorts a block's logs by index; the stream sorts the merged window.
+        source.script(TIP, vec![(Duration::ZERO, Ok(vec![tip_log(1), tip_log(0)]))]);
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        let prefix = vec![
+            log_at(TIP - 3, hash_of(TIP - 3), stream_address(), stream_topic(), 0),
+            log_at(TIP - 1, hash_of(TIP - 1), stream_address(), stream_topic(), 0),
+        ];
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1)
+                .with_blocks(vec![busy_tip()])
+                .with_logs(prefix)
+                .with_shared_tip_logs(tip_logs),
+        ));
+
+        let (batch, _) =
+            first_live_batch(&provider, stream_filter(TIP - 3), TIP - 4, false, "test").await;
+
+        assert_eq!((batch.from_block, batch.to_block), (U64::from(TIP - 3), U64::from(TIP)));
+        assert_eq!(provider.ranges(), vec![(TIP - 3, TIP - 1)], "own eth_getLogs for the prefix");
+        assert_eq!(
+            block_and_index(&batch.logs),
+            vec![
+                (Some(TIP - 3), Some(0)),
+                (Some(TIP - 1), Some(0)),
+                (Some(TIP), Some(0)),
+                (Some(TIP), Some(1)),
+            ]
+        );
+        assert_eq!(source.calls(), vec![TIP]);
+        assert_eq!(counter(&SHARED_TIP_LOGS_SERVED_TOTAL, &[net, "prefix_rpc_plus_tip"]), 1.0);
+    }
+
+    /// The window ends at `TIP` but its last log is in `TIP - 2`, so the stream fetches
+    /// `TIP - 1..=TIP` again. The batch must not report `TIP` as indexed: a log the first
+    /// answer missed in those blocks would arrive after the progress said they were done.
+    #[tokio::test(start_paused = true)]
+    async fn live_batch_with_logs_reports_only_through_its_last_log_block() {
+        let logs = vec![log_at(TIP - 2, hash_of(TIP - 2), stream_address(), stream_topic(), 0)];
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1).with_blocks(vec![busy_tip()]).with_logs(logs),
+        ));
+
+        let (batch, _) =
+            first_live_batch(&provider, stream_filter(TIP - 3), TIP - 4, false, "test").await;
+
+        assert_eq!(provider.ranges(), vec![(TIP - 3, TIP)]);
+        assert_eq!((batch.from_block, batch.to_block), (U64::from(TIP - 3), U64::from(TIP - 2)));
+    }
+
+    /// The RPC's head goes from `TIP - 2` straight to `TIP`, so `TIP - 1` is never polled as
+    /// head, and the stream's own filtered `eth_getLogs` answers that block empty. The shared
+    /// unfiltered fetch has the block's logs; the stream must get them from it.
+    #[tokio::test(start_paused = true)]
+    async fn live_window_over_a_skipped_head_is_served_from_shared_cache() {
+        let net = "live-tip-skipped-head";
+        let source = ScriptedTipSource::new();
+        let skipped = log_at(TIP - 1, hash_of(TIP - 1), stream_address(), stream_topic(), 0);
+        source.script(TIP - 1, vec![(Duration::ZERO, Ok(vec![skipped.clone()]))]);
+        source.script(TIP, vec![(Duration::ZERO, Ok(vec![tip_log(0)]))]);
+        source.script_header(TIP - 1);
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        // The stream already delivered TIP - 2, read through the shared cache as head.
+        tip_logs.observe_head(TIP - 2, hash_of(TIP - 2), hash_of(TIP - 3), Bloom::ZERO);
+        // No `with_logs`: the stream's own eth_getLogs answers every window empty.
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1).with_blocks(vec![busy_tip()]).with_shared_tip_logs(tip_logs),
+        ));
+
+        let (batch, _) =
+            first_live_batch(&provider, stream_filter(TIP - 1), TIP - 2, false, "test").await;
+
+        assert_eq!((batch.from_block, batch.to_block), (U64::from(TIP - 1), U64::from(TIP)));
+        assert_eq!(
+            block_and_index(&batch.logs),
+            vec![(Some(TIP - 1), Some(0)), (Some(TIP), Some(0))],
+            "the skipped block's log is delivered"
+        );
+        assert!(provider.ranges().is_empty(), "no per-stream eth_getLogs");
+        assert_eq!(counter(&SHARED_TIP_LOGS_SERVED_TOTAL, &[net, "prefix_rpc_plus_tip"]), 0.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_reorg_arms_invalidate_shared_cache() {
+        let net = "live-tip-reorg";
+        let source = ScriptedTipSource::new();
+        let mut removed = tip_log(0);
+        removed.removed = true;
+        source.script(TIP, vec![(Duration::from_millis(100), Ok(vec![removed]))]);
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        // Two head polls: the one that schedules the block and the one that serves the removed
+        // log; the third fails and stops the loop before it observes the head again.
+        let provider = Arc::new(
+            RecordingLiveProvider::recording(
+                MockChainProvider::new(1)
+                    .with_blocks(vec![busy_tip()])
+                    .with_shared_tip_logs(tip_logs.clone()),
+            )
+            .with_head_polls(2),
+        );
+
+        let (batch, _) =
+            first_live_batch(&provider, stream_filter(TIP), TIP - 1, false, "test").await;
+
+        assert_eq!(
+            batch.reorg.as_ref().map(|reorg| reorg.fork_block),
+            Some(U64::from(TIP)),
+            "the removed log is a reorg signal"
+        );
+        assert!(provider.ranges().is_empty());
+        assert_eq!(
+            tip_logs.lookup(TIP, TIP, tip_hash()),
+            TipLookup::Fallback(FallbackReason::NotScheduled),
+            "the reorg arm dropped the block from the cache"
+        );
+
+        // The next observation of the head schedules the block again.
+        let notified = tip_logs.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        tip_logs.observe_head(TIP, tip_hash(), hash_of(TIP - 1), Bloom::repeat_byte(0xff));
+        notified.await;
+        assert!(matches!(tip_logs.lookup(TIP, TIP, tip_hash()), TipLookup::ServeTip(_)));
+        assert_eq!(source.calls(), vec![TIP, TIP]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_knob_keeps_per_stream_path() {
+        let net = "live-tip-disabled";
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1).with_blocks(vec![busy_tip()]).with_logs(vec![tip_log(0)]),
+        ));
+        assert!(provider.shared_tip_logs().is_none(), "the knob is off: no handle");
+
+        let (batch, _) = first_live_batch(&provider, stream_filter(TIP), TIP - 1, false, net).await;
+
+        assert_eq!(provider.ranges(), vec![(TIP, TIP)], "the stream's own tip eth_getLogs");
+        assert_eq!(batch.logs, vec![stamped(tip_log(0))]);
+        for mode in SERVED_MODES {
+            assert_eq!(counter(&SHARED_TIP_LOGS_SERVED_TOTAL, &[net, mode]), 0.0);
+        }
+        for reason in FALLBACK_REASONS {
+            assert_eq!(counter(&SHARED_TIP_LOGS_FALLBACKS_TOTAL, &[net, reason]), 0.0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn safe_distance_stream_does_not_observe_heads() {
+        let net = "live-tip-safe-distance";
+        let source = ScriptedTipSource::new();
+        source.script(TIP, vec![(Duration::ZERO, Ok(vec![tip_log(0)]))]);
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1)
+                .with_blocks(vec![busy_tip()])
+                .with_logs(vec![tip_log(0)])
+                .with_shared_tip_logs(tip_logs.clone()),
+        ));
+
+        let (batch, _) =
+            first_live_batch_at(&provider, stream_filter(TIP - 1), TIP - 2, false, net, 1).await;
+
+        assert_eq!(
+            (batch.from_block, batch.to_block),
+            (U64::from(TIP - 1), U64::from(TIP - 1)),
+            "the window stops one block behind the tip"
+        );
+        assert_eq!(provider.ranges(), vec![(TIP - 1, TIP - 1)], "the stream's own eth_getLogs");
+        assert!(source.calls().is_empty(), "a stream that cannot read the cache starts no fetch");
+        assert!(
+            matches!(
+                tip_logs.lookup(TIP, TIP, tip_hash()),
+                TipLookup::Fallback(FallbackReason::NotScheduled)
+            ),
+            "the tip was never observed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bloom_negative_skip_still_wins() {
+        let net = "live-tip-bloom-skip";
+        let source = ScriptedTipSource::new();
+        source.script(TIP, vec![(Duration::ZERO, Ok(vec![tip_log(0)]))]);
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        let quiet_tip = tip_block(TIP, tip_hash(), Bloom::repeat_byte(0x01));
+        assert!(
+            !is_relevant_block(
+                &Some(HashSet::from([stream_address()])),
+                &stream_topic(),
+                &quiet_tip
+            ),
+            "the bloom is negative for the stream"
+        );
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1).with_blocks(vec![quiet_tip]).with_shared_tip_logs(tip_logs),
+        ));
+
+        let (batch, _) =
+            first_live_batch(&provider, stream_filter(TIP), TIP - 1, false, "test").await;
+
+        assert_eq!((batch.from_block, batch.to_block), (U64::from(TIP), U64::from(TIP)));
+        assert!(batch.logs.is_empty(), "the bloom skip answers the window empty");
+        assert!(provider.ranges().is_empty(), "no own eth_getLogs");
+        for mode in SERVED_MODES {
+            assert_eq!(counter(&SHARED_TIP_LOGS_SERVED_TOTAL, &[net, mode]), 0.0, "no lookup");
+        }
+        for reason in FALLBACK_REASONS {
+            assert_eq!(counter(&SHARED_TIP_LOGS_FALLBACKS_TOTAL, &[net, reason]), 0.0);
+        }
+        // The block's shared fetch belongs to the network, not to this stream: it still ran.
+        assert_eq!(source.calls(), vec![TIP]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observe_head_runs_without_a_coordinator() {
+        // `first_live_batch` passes `reorg_coordinator = None`: the head is observed, fetched
+        // once and served without one.
+        let net = "live-tip-no-coordinator";
+        let source = ScriptedTipSource::new();
+        source.script(TIP, vec![(Duration::ZERO, Ok(vec![tip_log(0)]))]);
+        let tip_logs = SharedTipLogs::new(net, source.clone(), settings());
+        let provider = Arc::new(RecordingLiveProvider::recording(
+            MockChainProvider::new(1)
+                .with_blocks(vec![busy_tip()])
+                .with_shared_tip_logs(tip_logs.clone()),
+        ));
+
+        let (batch, _) =
+            first_live_batch(&provider, stream_filter(TIP), TIP - 1, false, "test").await;
+
+        assert_eq!(batch.logs, vec![stamped(tip_log(0))]);
+        assert_eq!(source.calls(), vec![TIP]);
+        assert_eq!(counter(&SHARED_TIP_LOGS_BLOCKS_TOTAL, &[net, "ready"]), 1.0);
+        assert!(matches!(tip_logs.lookup(TIP, TIP, tip_hash()), TipLookup::ServeTip(_)));
+        assert!(provider.ranges().is_empty());
     }
 
     // --- retry_with_block_range tests ---
@@ -2717,7 +4641,7 @@ mod tests {
                     })
                 })
                 .collect();
-            SequencedFetchBatch { sequence_id: sid, results, is_final }
+            SequencedFetchBatch { sequence_id: sid, results, is_final, complete: is_final }
         }
 
         fn drained_from_blocks(
@@ -2727,6 +4651,20 @@ mod tests {
                 .into_iter()
                 .map(|r| r.expect("test batch had no errors").from_block.to::<u64>())
                 .collect()
+        }
+
+        #[test]
+        fn reorder_holds_back_everything_after_an_incomplete_sub_range() {
+            let mut buf = ReorderBuffer::new();
+            assert!(buf.accept(batch(1, &[200], true)).is_empty());
+            let mut stopped = batch(0, &[100], true);
+            stopped.complete = false;
+
+            let out = drained_from_blocks(buf.accept(stopped));
+
+            assert_eq!(out, vec![100], "the stopped sub-range's own blocks still go out");
+            assert!(buf.halted());
+            assert!(buf.accept(batch(2, &[300], true)).is_empty());
         }
 
         #[test]
@@ -2914,8 +4852,13 @@ mod tests {
             // unblock the dispatcher.
             let (tx, _rx) = mpsc::channel::<SequencedFetchBatch>(1);
             // Fill the buffer so try_send fails.
-            tx.try_send(SequencedFetchBatch { sequence_id: 0, results: vec![], is_final: false })
-                .expect("first send fits");
+            tx.try_send(SequencedFetchBatch {
+                sequence_id: 0,
+                results: vec![],
+                is_final: false,
+                complete: false,
+            })
+            .expect("first send fits");
 
             let cancel = CancellationToken::new();
             let active = Arc::new(AtomicUsize::new(1));
@@ -2995,6 +4938,24 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn fetch_logs_once_with_logs_reports_only_through_its_last_log_block() {
+            let logs = vec![make_log_at_block(120), make_log_at_block(180)];
+            let mock = MockChainProvider::new(1).with_logs(logs);
+            let filter = RindexerEventFilter::empty_for_test()
+                .set_from_block(U64::from(100))
+                .set_to_block(U64::from(200));
+
+            let bc = BlockClock::new(None, None, Arc::new(MockChainProvider::new(1)));
+            let (result, next, _kind) =
+                fetch_logs_once(false, &bc, &mock, filter, None, U64::from(500), "test").await;
+
+            let r = result.expect("should return logs");
+            assert_eq!((r.from_block, r.to_block), (U64::from(100), U64::from(180)));
+            let next = next.expect("more range remaining");
+            assert_eq!(next.next.from_block(), r.to_block + U64::from(1));
+        }
+
+        #[tokio::test]
         async fn fetch_logs_once_from_gt_to_corrects_instead_of_failing() {
             let mock = MockChainProvider::new(1);
             let filter = RindexerEventFilter::empty_for_test()
@@ -3008,6 +4969,683 @@ mod tests {
             assert!(result.is_none(), "no logs emitted for inverted range");
             let next = next.expect("self-correction returns a fixed next filter");
             assert_eq!(next.next.from_block(), U64::from(200));
+        }
+    }
+
+    /// Issue #348: a node that pruned history answers `eth_getLogs` below its floor with
+    /// JSON-RPC 4444 (geth, reth, Nethermind). Asking again for the same range is the only way
+    /// to get those blocks: a smaller range has the same hole, skipping it loses events, and
+    /// load-balanced pools (rpc.flashbots.net mixes archive and pruned nodes) serve it later.
+    mod pruned_history {
+        use super::*;
+
+        /// The node has no history below this block; the streams start at block 100.
+        const FLOOR: u64 = 105;
+        /// Bounds on the wait between two attempts at a pruned range.
+        const MIN_RETRY_GAP: Duration = Duration::from_millis(500);
+        const MAX_RETRY_GAP: Duration = Duration::from_secs(60);
+
+        /// A node over `inner` that is never cancelled by its request count.
+        fn node(inner: MockChainProvider) -> RecordingLiveProvider {
+            let mut provider = RecordingLiveProvider::recording(inner);
+            provider.cancel_after_requests = usize::MAX;
+            provider
+        }
+
+        /// A node with no history below `FLOOR`, cancelled at its `requests`-th request.
+        fn pruned_node(requests: usize) -> Arc<RecordingLiveProvider> {
+            let mut provider = node(MockChainProvider::new(1)).with_history_floor(FLOOR);
+            provider.cancel_after_requests = requests;
+            Arc::new(provider)
+        }
+
+        fn http_error(status: u16, body: &str) -> ProviderError {
+            ProviderError::RequestFailed(alloy::transports::TransportErrorKind::http_error(
+                status,
+                body.to_string(),
+            ))
+        }
+
+        /// Historical-only stream over blocks 100..=110.
+        async fn history_config(
+            provider: Arc<RecordingLiveProvider>,
+        ) -> Arc<EventProcessingConfig> {
+            let cancel_token = provider.cancel_token.clone();
+            let mut config =
+                make_live_timestamp_config(provider.clone(), provider, cancel_token).await;
+            if let EventProcessingConfig::ContractEventProcessing(contract_config) =
+                Arc::get_mut(&mut config).unwrap()
+            {
+                contract_config.live_indexing = false;
+                contract_config.timestamps = false;
+            }
+            config
+        }
+
+        /// Everything the history stream hands its consumer, one line per item.
+        async fn run_history(provider: &Arc<RecordingLiveProvider>) -> Vec<String> {
+            let config = history_config(provider.clone()).await;
+            fetch_logs_stream(config, false, None, None).map(describe).collect().await
+        }
+
+        /// Runs one parallel worker over blocks 100..=500. Returns its final batch, and whether
+        /// that batch says the whole sub-range was covered.
+        async fn run_worker(provider: &Arc<RecordingLiveProvider>) -> (Vec<String>, bool) {
+            let config = history_config(provider.clone()).await;
+            let (tx, mut rx) = mpsc::channel(4);
+            parallel_worker(
+                config,
+                WorkerState {
+                    sequence_id: 0,
+                    filter: make_address_filter(),
+                    max_block_range_limitation: None,
+                    original_max_limit: None,
+                },
+                tx,
+                provider.cancel_token.clone(),
+                Arc::new(AdaptiveConcurrency::new(1, 1, 1)),
+                Arc::new(AtomicUsize::new(1)),
+                Arc::new(Notify::new()),
+            )
+            .await;
+            let batch = rx.recv().await.expect("the worker reports its sub-range");
+            assert!(batch.is_final);
+            (batch.results.into_iter().map(describe).collect(), batch.complete)
+        }
+
+        fn describe(result: Result<FetchLogsResult, Box<dyn Error + Send>>) -> String {
+            match result {
+                Ok(batch) => format!(
+                    "logs {}..={} at blocks {:?}",
+                    batch.from_block,
+                    batch.to_block,
+                    batch.logs.iter().map(|log| log.block_number.unwrap()).collect::<Vec<_>>()
+                ),
+                Err(error) => format!("error: {error}"),
+            }
+        }
+
+        fn assert_paced(provider: &RecordingLiveProvider) {
+            let times = provider.request_times();
+            for (retry, pair) in times.windows(2).enumerate() {
+                let gap = pair[1] - pair[0];
+                assert!(
+                    (MIN_RETRY_GAP..=MAX_RETRY_GAP).contains(&gap),
+                    "retry {} came {gap:?} after the attempt before it",
+                    retry + 1
+                );
+            }
+        }
+
+        /// The range requested right after `error` answered the request for 100..=110.
+        async fn range_after(error: ProviderError) -> (u64, u64) {
+            let mut provider = node(MockChainProvider::new(1)).with_logs_errors([error]);
+            provider.cancel_after_requests = 2;
+            let provider = Arc::new(provider);
+            run_history(&provider).await;
+            let ranges = provider.ranges();
+            assert_eq!(ranges.len(), 2, "one failed request and one retry: {ranges:?}");
+            ranges[1]
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_retries_a_pruned_range_unchanged() {
+            let provider = pruned_node(12);
+
+            let published = run_history(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 110); 12], "every attempt asks for it all");
+            assert!(
+                published.is_empty(),
+                "nothing is published for unserved blocks: {published:?}"
+            );
+            assert_paced(&provider);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_takes_a_pruned_range_once_the_node_serves_it() {
+            let provider = Arc::new(
+                node(
+                    MockChainProvider::new(1)
+                        .with_logs(vec![make_log_at_block(100), make_log_at_block(110)]),
+                )
+                .with_logs_errors((0..3).map(|_| pruned_history_error(100, FLOOR))),
+            );
+
+            let published = run_history(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 110); 4]);
+            assert_eq!(published, vec!["logs 100..=110 at blocks [100, 110]"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_stops_waiting_on_a_pruned_range_when_cancelled() {
+            // The request cap only ends a loop that never waits.
+            let provider = pruned_node(1_000);
+            let cancel_at = Duration::from_secs(10);
+            let cancel_token = provider.cancel_token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(cancel_at).await;
+                cancel_token.cancel();
+            });
+
+            let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
+
+            let started = Instant::now();
+            let published = run_history(&provider).await;
+            let elapsed = started.elapsed();
+
+            assert!(
+                !logs.text().contains("Finished indexing historic events"),
+                "stopped with blocks 100 - 110 unserved, yet reported finished"
+            );
+            assert!(elapsed >= cancel_at, "still retrying when cancelled, stopped at {elapsed:?}");
+            assert!(
+                elapsed <= cancel_at + Duration::from_secs(1),
+                "a pending retry outlived cancellation: stopped at {elapsed:?}"
+            );
+            assert!(
+                provider.request_times().iter().all(|at| *at - started <= cancel_at),
+                "requested again after cancellation"
+            );
+            assert!(published.is_empty(), "{published:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn pruned_history_is_recognised_by_its_error_code() {
+            let envelope = r#"{"jsonrpc":"2.0","id":1,"error":{"code":4444,"message":"pruned history unavailable"}}"#;
+            let answers = [
+                ("geth", rpc_error(4444, "pruned history unavailable")),
+                ("reth", pruned_history_error(100, FLOOR)),
+                ("nethermind", rpc_error(4444, "Pruned history unavailable")),
+                ("any wording", rpc_error(4444, "history expired")),
+                ("http 400 body", http_error(400, envelope)),
+            ];
+
+            for (node, error) in answers {
+                assert_eq!(range_after(error).await, (100, 110), "{node}: retry the whole range");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn other_errors_still_resize_the_range() {
+            assert_eq!(range_after(rpc_error(-32603, "internal error")).await, (100, 105));
+            assert_eq!(
+                range_after(rpc_error(-32602, "this block range should work: [0x64, 0x66]")).await,
+                (100, 102),
+                "the provider's range hint"
+            );
+            // The code decides, not the wording.
+            assert_eq!(
+                range_after(rpc_error(
+                    -32000,
+                    "pruned history unavailable: requested 100, earliest available 105"
+                ))
+                .await,
+                (100, 105)
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pruned_range_is_reported_with_its_cause_and_remedy() {
+            let (logs, _guard) = CapturedLogs::install();
+            let provider = pruned_node(3);
+            let config = history_config(provider.clone()).await;
+            let event = config.info_log_name();
+
+            fetch_logs_stream(config, false, None, None).collect::<Vec<_>>().await;
+
+            let text = logs.text();
+            let line = text
+                .lines()
+                .find(|line| line.contains("pruned history unavailable: requested 100"))
+                .unwrap_or_else(|| panic!("no log line carries the node's answer:\n{text}"));
+            for part in
+                [" ERROR ", event.as_str(), "100 - 110", "archive", "new index", "start_block"]
+            {
+                assert!(line.contains(part), "{part:?} missing from: {line}");
+            }
+            assert!(
+                !text.contains("Computed a fallback block range"),
+                "a pruned range is not a range-size problem:\n{text}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pruned_address_chunk_publishes_no_partial_batch() {
+            let (provider, asserter) =
+                JsonRpcCachedProvider::mock_with_asserter_and_address_filtering(
+                    1,
+                    AddressFiltering::MaxAddressPerGetLogsRequest(1),
+                );
+            asserter.push_success(&vec![make_log_at_block_with_index(100, 0)]);
+            asserter.push_failure(pruned_history_payload(100, FLOOR));
+            let (tx, mut rx) = mpsc::channel(4);
+
+            let result = fetch_historic_logs_stream(
+                false,
+                BlockClock::new(None, None, Arc::new(MockChainProvider::new(1))),
+                provider.as_ref(),
+                &tx,
+                &B256::ZERO,
+                make_address_filter(),
+                None,
+                U64::from(500),
+                "test",
+            )
+            .await
+            .expect("the range stays pending");
+
+            assert!(rx.try_recv().is_err(), "one chunk's logs were published without the other's");
+            assert_eq!(
+                (result.next.from_block(), result.next.to_block()),
+                (U64::from(100), U64::from(500))
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn parallel_worker_retries_a_pruned_range_unchanged() {
+            // More attempts than the worker's stuck-range limit.
+            let provider = pruned_node(15);
+
+            let (published, complete) = run_worker(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 500); 15], "every attempt asks for it all");
+            assert!(published.is_empty(), "nothing for unserved blocks: {published:?}");
+            // Cancelled while waiting: the reorder buffer must not release later sub-ranges.
+            assert!(!complete, "stopped with blocks 100 - 500 unserved");
+            assert_paced(&provider);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_worker_stopped_during_rate_limit_backoff_asks_nothing_more() {
+            let provider = Arc::new(node(MockChainProvider::new(1)));
+            let controller = Arc::new(AdaptiveConcurrency::new(1, 1, 1));
+            for _ in 0..7 {
+                controller.record_rate_limit(); // 500ms doubling to the 30s cap
+            }
+            let cancel_token = provider.cancel_token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                cancel_token.cancel();
+            });
+            let (tx, mut rx) = mpsc::channel(4);
+            let config = history_config(provider.clone()).await;
+
+            // The stop lands at 1s, well inside the 30s backoff.
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                parallel_worker(
+                    config,
+                    WorkerState {
+                        sequence_id: 0,
+                        filter: make_address_filter(),
+                        max_block_range_limitation: None,
+                        original_max_limit: None,
+                    },
+                    tx,
+                    provider.cancel_token.clone(),
+                    controller,
+                    Arc::new(AtomicUsize::new(1)),
+                    Arc::new(Notify::new()),
+                ),
+            )
+            .await
+            .expect("the stop ends the worker without sitting out the backoff");
+
+            let batch = rx.recv().await.expect("the worker reports its sub-range");
+            assert!(provider.ranges().is_empty(), "asked after the stop: {:?}", provider.ranges());
+            assert!(!batch.complete);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_worker_stopped_after_partial_recovery_is_incomplete() {
+            // 4444, then an unrelated error shrinks the range, which is served. The stop lands
+            // before blocks 176 - 500 are fetched, with the pruned backoff already reset.
+            let mut provider = node(MockChainProvider::new(1)).with_logs_answers([
+                Some(pruned_history_error(100, FLOOR)),
+                Some(rpc_error(-32603, "internal error")),
+            ]);
+            provider.cancel_after_requests = 3;
+            let provider = Arc::new(provider);
+
+            let (published, complete) = run_worker(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 500), (100, 500), (100, 175)]);
+            assert_eq!(published, vec!["logs 100..=175 at blocks []"]);
+            assert!(!complete, "blocks 176 - 500 were never fetched");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn parallel_worker_takes_a_pruned_range_once_the_node_serves_it() {
+            let logs = [100, 500]
+                .map(|block| {
+                    let mut log = make_log_at_block(block);
+                    log.inner.address = Address::from([1u8; 20]);
+                    log
+                })
+                .to_vec();
+            let provider = Arc::new(
+                node(MockChainProvider::new(1).with_logs(logs))
+                    .with_logs_errors((0..12).map(|_| pruned_history_error(100, FLOOR))),
+            );
+
+            let (published, complete) = run_worker(&provider).await;
+
+            assert_eq!(provider.ranges(), vec![(100, 500); 13]);
+            assert_eq!(published, vec!["logs 100..=500 at blocks [100, 500]"]);
+            assert!(complete);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn live_refetches_a_pruned_window_whole() {
+            let next_block = tip_block(TIP + 1, B256::repeat_byte(0x42), Bloom::repeat_byte(0xff));
+            let provider = Arc::new(
+                node(
+                    MockChainProvider::new(1)
+                        .with_blocks(vec![busy_tip(), next_block])
+                        .with_logs(vec![tip_log(0)]),
+                )
+                .with_logs_errors((0..3).map(|_| rpc_error(4444, "pruned history unavailable"))),
+            );
+            provider.inner.set_head(TIP);
+            // The head moves on while the window waits for its retry.
+            let chain = provider.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                chain.inner.set_head(TIP + 1);
+            });
+
+            let (batch, _) =
+                first_live_batch(&provider, stream_filter(TIP - 3), TIP - 4, false, "test").await;
+
+            let ranges = provider.ranges();
+            assert_eq!(ranges.len(), 4, "{ranges:?}");
+            assert!(
+                ranges.iter().all(|(from, _)| *from == TIP - 3),
+                "every retry starts at the unserved block: {ranges:?}"
+            );
+            assert_paced(&provider);
+            for (retry, pair) in provider.request_times().windows(2).enumerate() {
+                let (wait, backoff) = (pair[1] - pair[0], Duration::from_secs(1 << retry));
+                assert!(wait >= backoff, "retry {} waited {wait:?}, under {backoff:?}", retry + 1);
+            }
+            assert_eq!(batch.from_block, U64::from(TIP - 3));
+            assert_eq!(block_and_index(&batch.logs), vec![(Some(TIP), Some(0))]);
+            let head_polls = provider.head_polls.load(Ordering::SeqCst);
+            assert!(head_polls > 20, "the head is polled while the window waits: {head_polls}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_live_reorg_does_not_skip_a_pruned_window() {
+            let (notifications, _) = tokio::sync::broadcast::channel(4);
+            let provider = Arc::new(
+                node(
+                    MockChainProvider::new(1)
+                        .with_blocks(vec![busy_tip()])
+                        .with_logs(vec![tip_log(0)]),
+                )
+                .with_logs_errors((0..3).map(|_| rpc_error(4444, "pruned history unavailable")))
+                .with_chain_notifications(notifications.clone()),
+            );
+            provider.inner.set_head(TIP);
+            // The tip is reorged while blocks TIP-3 - TIP wait for their retry.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                notifications
+                    .send(crate::notifications::ChainStateNotification::Reverted {
+                        from_block: TIP,
+                        to_block: TIP,
+                    })
+                    .expect("the live loop listens for chain notifications");
+            });
+
+            let (batch, _) = first_live_batch_where(
+                &provider,
+                stream_filter(TIP - 3),
+                TIP - 4,
+                false,
+                "test",
+                0,
+                |batch| batch.reorg.is_none(),
+            )
+            .await;
+
+            let ranges = provider.ranges();
+            assert!(
+                ranges.iter().all(|(from, _)| *from == TIP - 3),
+                "blocks TIP-3 - TIP-1 were never served, yet skipped: {ranges:?}"
+            );
+            assert_eq!(batch.from_block, U64::from(TIP - 3));
+            assert_eq!(block_and_index(&batch.logs), vec![(Some(TIP), Some(0))]);
+        }
+
+        #[test]
+        fn a_reorg_rewinds_the_live_cursor_but_never_moves_it_forward() {
+            let rewind = |from: u64, last_seen: u64, fork: u64| {
+                let (filter, last_seen) =
+                    rewind_to_fork(stream_filter(from), U64::from(last_seen), fork);
+                (filter.from_block().to::<u64>(), last_seen.to::<u64>())
+            };
+            assert_eq!(rewind(TIP + 1, TIP, TIP - 2), (TIP - 2, TIP - 3), "fork behind the cursor");
+            assert_eq!(
+                rewind(TIP - 3, TIP - 4, TIP),
+                (TIP - 3, TIP - 4),
+                "fork past unserved blocks"
+            );
+        }
+
+        #[test]
+        fn the_wait_doubles_up_to_thirty_seconds() {
+            let waits: Vec<u64> =
+                (0..8).map(|retry| pruned_history_retry_delay(retry).as_secs()).collect();
+            assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+            assert_eq!(pruned_history_retry_delay(u32::MAX), Duration::from_secs(30));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_keeps_backing_off_across_a_resized_retry() {
+            // An unrelated error between two pruned answers resizes the range but serves
+            // nothing, so the next wait carries on from where the backoff was.
+            let provider = Arc::new(node(MockChainProvider::new(1)).with_logs_errors([
+                pruned_history_error(100, FLOOR),
+                pruned_history_error(100, FLOOR),
+                rpc_error(-32603, "internal error"),
+                pruned_history_error(100, FLOOR),
+            ]));
+
+            run_history(&provider).await;
+
+            let ranges = provider.ranges();
+            assert_eq!(ranges[..4], [(100, 110), (100, 110), (100, 110), (100, 105)]);
+            let times = provider.request_times();
+            let wait = times[4] - times[3];
+            assert!(wait >= Duration::from_secs(4), "third pruned answer waited only {wait:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn history_starts_the_backoff_over_after_progress() {
+            let provider = Arc::new(node(MockChainProvider::new(1)).with_logs_answers([
+                Some(pruned_history_error(100, FLOOR)),
+                Some(rpc_error(-32603, "internal error")),
+                None,
+                Some(pruned_history_error(106, FLOOR)),
+            ]));
+
+            run_history(&provider).await;
+
+            let ranges = provider.ranges();
+            assert_eq!(ranges[..3], [(100, 110), (100, 110), (100, 105)]);
+            assert_eq!(ranges[3].0, 106, "{ranges:?}");
+            let times = provider.request_times();
+            let wait = times[4] - times[3];
+            assert!(
+                (Duration::from_secs(1)..Duration::from_secs(2)).contains(&wait),
+                "blocks 100 - 105 were served, so the wait starts over at 1s, not {wait:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn parallel_worker_starts_the_backoff_over_after_progress() {
+            let mut log = make_log_at_block(200);
+            log.inner.address = Address::from([1u8; 20]);
+            let provider =
+                Arc::new(node(MockChainProvider::new(1).with_logs(vec![log])).with_logs_answers([
+                    Some(pruned_history_error(100, FLOOR)),
+                    Some(pruned_history_error(100, FLOOR)),
+                    None,
+                    Some(pruned_history_error(201, FLOOR)),
+                ]));
+
+            run_worker(&provider).await;
+
+            let ranges = provider.ranges();
+            assert_eq!(ranges[..4], [(100, 500), (100, 500), (100, 500), (201, 500)]);
+            let times = provider.request_times();
+            let wait = times[4] - times[3];
+            assert!(
+                (Duration::from_secs(1)..Duration::from_secs(2)).contains(&wait),
+                "blocks 100 - 200 were served, so the wait starts over at 1s, not {wait:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_worker_stops_waiting_once_its_consumer_is_gone() {
+            let provider = pruned_node(1_000);
+            let config = history_config(provider.clone()).await;
+            let (tx, rx) = mpsc::channel(4);
+            let worker = tokio::spawn(parallel_worker(
+                config,
+                WorkerState {
+                    sequence_id: 0,
+                    filter: make_address_filter(),
+                    max_block_range_limitation: None,
+                    original_max_limit: None,
+                },
+                tx,
+                provider.cancel_token.clone(),
+                Arc::new(AdaptiveConcurrency::new(1, 1, 1)),
+                Arc::new(AtomicUsize::new(1)),
+                Arc::new(Notify::new()),
+            ));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let requests = provider.ranges().len();
+
+            drop(rx);
+
+            tokio::time::timeout(Duration::from_secs(1), worker)
+                .await
+                .expect("the worker stops once nothing can receive its blocks")
+                .expect("the worker does not panic");
+            assert_eq!(provider.ranges().len(), requests, "asked again with no consumer left");
+        }
+
+        /// Historical-only stream over blocks 100..=2099 split across two parallel workers:
+        /// 100..=1099 and 1100..=2099.
+        async fn parallel_history_config(
+            provider: Arc<RecordingLiveProvider>,
+        ) -> Arc<EventProcessingConfig> {
+            let mut config = history_config(provider).await;
+            if let EventProcessingConfig::ContractEventProcessing(contract_config) =
+                Arc::get_mut(&mut config).unwrap()
+            {
+                contract_config.end_block = U64::from(2099);
+                contract_config.config.fetch_concurrency = Some(2);
+            }
+            config
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_backfill_stops_once_its_consumer_is_gone() {
+            let provider = Arc::new(node(MockChainProvider::new(1)).with_history_floor(1100));
+            let stream = fetch_logs_stream(
+                parallel_history_config(provider.clone()).await,
+                false,
+                None,
+                None,
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let requests = provider.ranges();
+
+            drop(stream);
+            tokio::time::sleep(Duration::from_secs(120)).await;
+
+            assert_eq!(provider.ranges(), requests, "asked again with no consumer left");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_backfill_releases_later_blocks_once_the_range_is_served() {
+            // Blocks below 1100 are pruned for three answers; the second worker is served at
+            // once and waits in the reorder buffer.
+            let provider = Arc::new(
+                node(
+                    MockChainProvider::new(1)
+                        .with_logs(vec![make_log_at_block(500), make_log_at_block(1500)]),
+                )
+                .with_history_floor_for(1100, 3),
+            );
+            let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
+            let config = parallel_history_config(provider.clone()).await;
+
+            let published: Vec<String> =
+                fetch_logs_stream(config, false, None, None).map(describe).collect().await;
+
+            assert_eq!(
+                published,
+                vec![
+                    "logs 100..=500 at blocks [500]",
+                    "logs 501..=1099 at blocks []",
+                    "logs 1100..=1500 at blocks [1500]",
+                    "logs 1501..=2099 at blocks []",
+                ]
+            );
+            assert!(logs.text().contains("Finished parallel indexing historic events"));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_backfill_stopped_before_it_starts_is_not_finished() {
+            let provider = Arc::new(node(MockChainProvider::new(1)));
+            provider.cancel_token.cancel();
+            let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
+            let config = parallel_history_config(provider.clone()).await;
+
+            let published: Vec<String> =
+                fetch_logs_stream(config, false, None, None).map(describe).collect().await;
+
+            assert!(published.is_empty(), "{published:?}");
+            assert!(
+                !logs.text().contains("Finished parallel indexing historic events"),
+                "no sub-range was fetched, yet reported finished"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_parallel_backfill_stopped_on_a_pruned_range_publishes_nothing_past_it() {
+            // Blocks below 1100 are pruned: the first worker waits, the second is served.
+            let provider = Arc::new(
+                node(MockChainProvider::new(1).with_logs(vec![make_log_at_block(1500)]))
+                    .with_history_floor(1100),
+            );
+            let cancel_token = provider.cancel_token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                cancel_token.cancel();
+            });
+            let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
+            let config = parallel_history_config(provider.clone()).await;
+
+            let published: Vec<String> =
+                fetch_logs_stream(config, false, None, None).map(describe).collect().await;
+
+            assert!(provider.ranges().contains(&(1100, 2099)), "{:?}", provider.ranges());
+            assert!(
+                published.is_empty(),
+                "nothing past the unserved blocks reaches the consumer: {published:?}"
+            );
+            assert!(
+                !logs.text().contains("Finished parallel indexing historic events"),
+                "stopped with blocks 100 - 1099 unserved, yet reported finished"
+            );
         }
     }
 }

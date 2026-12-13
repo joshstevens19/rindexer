@@ -100,13 +100,20 @@ fn evaluate_condition(value: &Value, condition: &str) -> bool {
     // Legacy format: `> 5 && < 10`
     // Target format: `_placeholder_ > 5 && _placeholder_ < 10`
     //
-    // The regex finds `&&` or `||` and replaces it with ` [OPERATOR] _placeholder_ `,
-    // effectively inserting the subject of the expression for each subsequent clause.
-    let reconstructed_after_ops =
-        LOGICAL_OPERATOR_RE.replace_all(condition.trim(), " $1 _placeholder_ ");
-
-    // Prepend the placeholder for the very first clause.
-    let final_expr = format!("_placeholder_ {reconstructed_after_ops}");
+    // The regex finds `&&` or `||` and the subject is inserted before every clause.
+    // Each clause also gets an operator if it lacks one: a bare value or a single `=` (both used
+    // in the docs, e.g. `"=1"` and `"0xa || 0xb"`) means equality.
+    let condition = condition.trim();
+    let mut final_expr = String::new();
+    let mut clause_start = 0;
+    for caps in LOGICAL_OPERATOR_RE.captures_iter(condition) {
+        let op_match = caps.get(0).expect("whole match");
+        let clause = legacy_clause_with_operator(&condition[clause_start..op_match.start()]);
+        final_expr.push_str(&format!("_placeholder_ {clause} {} ", &caps[1]));
+        clause_start = op_match.end();
+    }
+    let clause = legacy_clause_with_operator(&condition[clause_start..]);
+    final_expr.push_str(&format!("_placeholder_ {clause}"));
     let context = json!({ "_placeholder_": value });
 
     tracing::debug!(expression = final_expr, ?context, "Evaluating reconstructed expression");
@@ -114,6 +121,18 @@ fn evaluate_condition(value: &Value, condition: &str) -> bool {
     // Delegate to the proper engine.
     // If evaluation fails, default to `false`.
     filter_by_expression(&final_expr, &context).unwrap_or(false)
+}
+
+/// Makes a legacy clause start with a comparison operator, treating a bare value or `=` as `==`.
+fn legacy_clause_with_operator(clause: &str) -> String {
+    let clause = clause.trim();
+    if [">=", "<=", "==", "!=", ">", "<"].iter().any(|op| clause.starts_with(op)) {
+        clause.to_string()
+    } else if let Some(value) = clause.strip_prefix('=') {
+        format!("== {}", value.trim_start())
+    } else {
+        format!("== {clause}")
+    }
 }
 
 /// Filters event data based on a set of conditions.
@@ -314,6 +333,25 @@ mod tests {
         .unwrap()
         .clone()];
         assert!(!filter_event_data_by_conditions(&event_data, &conditions));
+    }
+
+    #[test]
+    fn test_legacy_conditions_from_the_stream_docs() {
+        // `"quoteParams.profileId": "=1"` from the streams docs
+        let event_data = json!({ "quoteParams": { "profileId": 1 } });
+        let conditions =
+            vec![json!({ "quoteParams.profileId": "=1" }).as_object().unwrap().clone()];
+        assert!(filter_event_data_by_conditions(&event_data, &conditions));
+
+        // `"from": "0xa || 0xb"` from the streams docs
+        let a = "0x0338ce5020c447f7e668dc2ef778025ce3982662";
+        let b = "0x1111111111111111111111111111111111111111";
+        let either = format!("{a} || {b}");
+        assert!(evaluate_condition(&json!(a), &either));
+        assert!(evaluate_condition(&json!(b), &either));
+        assert!(!evaluate_condition(&json!("0x2222222222222222222222222222222222222222"), &either));
+        assert!(evaluate_condition(&json!(5), "=5 || > 10"));
+        assert!(!evaluate_condition(&json!(6), "=5 || > 10"));
     }
 
     #[test]

@@ -1,21 +1,24 @@
-use std::path::Path;
-use tracing::{error, info};
-
+#![cfg_attr(not(feature = "clickhouse"), allow(dead_code))]
 use crate::{
     abi::{ABIInput, ABIItem, EventInfo, GenerateAbiPropertiesType},
+    database::{
+        generate::{
+            generate_indexer_contract_schema_name, generate_internal_factory_event_table_name,
+            generate_internal_factory_event_table_name_no_shorten,
+            GenerateTablesForIndexerSqlError,
+        },
+        postgres::generate::{
+            generate_internal_event_table_name_no_shorten,
+            GenerateInternalFactoryEventTableNameParams,
+        },
+    },
     helpers::camel_to_snake,
     indexer::Indexer,
+    manifest::contract::{injected_columns, FactoryDetailsYaml, Table},
     types::code::Code,
 };
-
-use crate::database::generate::{
-    generate_indexer_contract_schema_name, generate_internal_factory_event_table_name,
-    generate_internal_factory_event_table_name_no_shorten, GenerateTablesForIndexerSqlError,
-};
-use crate::database::postgres::generate::{
-    generate_internal_event_table_name_no_shorten, GenerateInternalFactoryEventTableNameParams,
-};
-use crate::manifest::contract::{injected_columns, FactoryDetailsYaml, Table};
+use std::path::Path;
+use tracing::{error, info};
 
 pub fn generate_reorg_block_hashes_table_clickhouse_sql() -> String {
     r#"CREATE TABLE IF NOT EXISTS rindexer_internal.reorg_block_hashes (
@@ -68,7 +71,7 @@ pub fn generate_tables_for_indexer_clickhouse(
             // runtime stores (include_events plus table-driving events)
             let raw_events: Vec<_> = event_names
                 .iter()
-                .filter(|e| contract.stores_raw_events(&e.name))
+                .filter(|e| contract.stores_raw_events(e.abi_name()))
                 .cloned()
                 .collect();
 
@@ -371,8 +374,9 @@ pub fn drop_tables_for_indexer_clickhouse(project_path: &Path, indexer: &Indexer
 
 #[allow(clippy::manual_strip)]
 pub fn solidity_type_to_clickhouse_type(abi_type: &str) -> String {
-    let is_array = abi_type.ends_with("[]");
-    let base_type = abi_type.trim_end_matches("[]");
+    // covers dynamic `T[]` and fixed size `T[N]` arrays
+    let (base_type, is_array) =
+        abi_type.split_once('[').map_or((abi_type, false), |(base, _)| (base, true));
 
     let sql_type = match base_type {
         "address" => "FixedString(42)",
@@ -428,5 +432,19 @@ pub fn solidity_type_to_clickhouse_type(abi_type: &str) -> String {
         format!("Array({})", sql_type)
     } else {
         sql_type.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solidity_type_to_clickhouse_type;
+
+    #[test]
+    fn fixed_size_arrays_map_to_array_columns() {
+        assert_eq!(solidity_type_to_clickhouse_type("uint256[2]"), "Array(UInt256)");
+        assert_eq!(solidity_type_to_clickhouse_type("uint8[3]"), "Array(UInt8)");
+        assert_eq!(solidity_type_to_clickhouse_type("address[2]"), "Array(FixedString(42))");
+        assert_eq!(solidity_type_to_clickhouse_type("uint8[]"), "Array(UInt8)");
+        assert_eq!(solidity_type_to_clickhouse_type("uint8"), "UInt8");
     }
 }

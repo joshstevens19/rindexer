@@ -9,14 +9,15 @@ use bb8_postgres::PostgresConnectionManager;
 use bytes::Buf;
 use dotenvy::dotenv;
 use futures::pin_mut;
+use openssl::ssl::{SslConnector, SslMethod, SslVersion};
+use postgres_openssl::MakeTlsConnector;
 use rust_decimal::Decimal;
 use tokio::{task, time::timeout};
 pub use tokio_postgres::types::{ToSql, Type as PgType};
 use tokio_postgres::{
-    binary_copy::BinaryCopyInWriter, config::SslMode, Config, CopyInSink, Error as PgError, Row,
-    Statement, ToStatement, Transaction as PgTransaction,
+    binary_copy::BinaryCopyInWriter, config::SslMode, error::SqlState, Config, CopyInSink,
+    Error as PgError, Row, Statement, ToStatement, Transaction as PgTransaction,
 };
-use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::error;
 
 use crate::database::generate::generate_event_table_columns_names_sql;
@@ -123,12 +124,36 @@ pub enum CursorAdvance {
 }
 
 pub struct PostgresClient {
-    pool: Pool<PostgresConnectionManager<MakeRustlsConnect>>,
+    pool: Pool<PostgresConnectionManager<MakeTlsConnector>>,
 }
 
 impl PostgresClient {
     pub async fn new() -> Result<Self, PostgresConnectionError> {
-        async fn _new(disable_ssl: bool) -> Result<PostgresClient, PostgresConnectionError> {
+        Self::connect(true, &mut false).await
+    }
+
+    /// Whether the server behind `DATABASE_URL` is up, like `pg_isready`: it accepts a connection
+    /// (same settings as [`PostgresClient::new`]), or rejects it with a server error such as a bad
+    /// password, so callers fail fast on that error instead of waiting. Failures are not logged,
+    /// so this can poll a database that is still starting up.
+    pub async fn is_ready() -> bool {
+        let mut server_answered = false;
+        match timeout(Duration::from_secs(3), Self::connect(false, &mut server_answered)).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(_)) => server_answered,
+            Err(_) => false,
+        }
+    }
+
+    async fn connect(
+        log_errors: bool,
+        server_answered: &mut bool,
+    ) -> Result<Self, PostgresConnectionError> {
+        async fn _new(
+            disable_ssl: bool,
+            log_errors: bool,
+            server_answered: &mut bool,
+        ) -> Result<PostgresClient, PostgresConnectionError> {
             let connection_str = connection_string()?;
             let mut config: Config = connection_str
                 .parse()
@@ -138,21 +163,22 @@ impl PostgresClient {
                 config.ssl_mode(SslMode::Disable);
             }
 
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let native = rustls_native_certs::load_native_certs();
-            for e in &native.errors {
-                tracing::debug!("Native cert load error (skipped): {}", e);
-            }
-            for cert in native.certs {
-                if let Err(e) = root_store.add(cert) {
-                    tracing::debug!("Skipped malformed native cert: {}", e);
+            let mut tls = SslConnector::builder(SslMethod::tls())
+                .map_err(|_| PostgresConnectionError::CouldNotCreateTlsConnector)?;
+            tls.set_min_proto_version(Some(SslVersion::TLS1_2))
+                .map_err(|_| PostgresConnectionError::CouldNotCreateTlsConnector)?;
+            // Vendored OpenSSL loads CAs from /usr/local/ssl, which macOS does
+            // not ship. /etc/ssl/cert.pem is the system bundle. Skip it when
+            // SSL_CERT_FILE or SSL_CERT_DIR is set, so those still define trust.
+            #[cfg(target_os = "macos")]
+            if env::var_os("SSL_CERT_FILE").is_none() && env::var_os("SSL_CERT_DIR").is_none() {
+                let apple_cas = std::path::Path::new("/etc/ssl/cert.pem");
+                if apple_cas.is_file() {
+                    tls.set_ca_file(apple_cas)
+                        .map_err(|_| PostgresConnectionError::CouldNotCreateTlsConnector)?;
                 }
             }
-            let tls_config = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            let tls_connector = MakeRustlsConnect::new(tls_config);
+            let tls_connector = MakeTlsConnector::new(tls.build());
 
             // Perform a direct connection test
             let (client, connection) =
@@ -161,18 +187,22 @@ impl PostgresClient {
                 {
                     Ok(Ok((client, connection))) => (client, connection),
                     Ok(Err(e)) => {
+                        *server_answered |= e
+                            .as_db_error()
+                            .is_some_and(|db| db.code() != &SqlState::CANNOT_CONNECT_NOW);
                         // retry without ssl if ssl has been attempted and failed
-                        if !disable_ssl
-                            && config.get_ssl_mode() != SslMode::Disable
-                            && !connection_str.contains("sslmode=require")
-                        {
-                            return Box::pin(_new(true)).await;
+                        if !disable_ssl && config.get_ssl_mode() == SslMode::Prefer {
+                            return Box::pin(_new(true, log_errors, server_answered)).await;
                         }
-                        error!("Error connecting to database: {}", e);
+                        if log_errors {
+                            error!("Error connecting to database: {}", pg_error_to_string(&e));
+                        }
                         return Err(PostgresConnectionError::CanNotConnectToDatabase);
                     }
                     Err(e) => {
-                        error!("Timeout connecting to database: {}", e);
+                        if log_errors {
+                            error!("Timeout connecting to database: {}", e);
+                        }
                         return Err(PostgresConnectionError::CanNotConnectToDatabase);
                     }
                 };
@@ -204,11 +234,11 @@ impl PostgresClient {
             Ok(PostgresClient { pool })
         }
 
-        _new(false).await
+        _new(false, log_errors, server_answered).await
     }
 
     pub async fn from_connection(
-        pool: Pool<PostgresConnectionManager<MakeRustlsConnect>>,
+        pool: Pool<PostgresConnectionManager<MakeTlsConnector>>,
     ) -> Result<Self, PostgresConnectionError> {
         Ok(Self { pool })
     }
@@ -581,7 +611,7 @@ impl PostgresClient {
 
     pub async fn raw_connection(
         &self,
-    ) -> Result<PooledConnection<'_, PostgresConnectionManager<MakeRustlsConnect>>, PostgresError>
+    ) -> Result<PooledConnection<'_, PostgresConnectionManager<MakeTlsConnector>>, PostgresError>
     {
         let conn = self.pool.get().await?;
 
@@ -699,7 +729,20 @@ impl PostgresClient {
                 .await?;
         }
 
-        // 4. Rewind last_synced_block checkpoints to fork_point - 1
+        // 4. Drop idempotency claims in the reorged range so a re-included log
+        //    can apply its arithmetic again. The reversal below undoes the
+        //    first apply; leaving the claim would skip the replay.
+        //    Indexers that never wrote a custom table do not have the claim
+        //    table yet (the e2e reorg harness is one). Create it first so the
+        //    DELETE is a no-op instead of aborting the rollback.
+        transaction.batch_execute(&super::generate::generate_table_op_claim_table_sql()).await?;
+        let delete_claims = "DELETE FROM rindexer_internal.table_op_claim \
+             WHERE network = $1 AND block_number >= $2 AND block_number <= $3";
+        transaction
+            .execute(delete_claims, &[&network, &fork_point_i64, &detection_point_i64])
+            .await?;
+
+        // 5. Rewind last_synced_block checkpoints to fork_point - 1
         let rewind_block = Decimal::from(fork_point.saturating_sub(1));
         for table in checkpoint_tables {
             let query = format!(

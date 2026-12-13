@@ -2,7 +2,8 @@ use std::fmt;
 use std::time::Duration;
 
 use alloy::primitives::U64;
-use serde::de::Visitor;
+use serde::de::{SeqAccess, Visitor};
+use serde::ser::Serializer;
 use serde::{de, Deserialize, Deserializer, Serialize};
 
 #[cfg(feature = "reth")]
@@ -75,6 +76,25 @@ pub struct HypersyncConfig {
     /// smaller, more parallel requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_bytes_target: Option<u64>,
+
+    /// Which part of indexing HyperSync serves logs for. Defaults to `backfill`.
+    #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
+    pub r#for: Option<HypersyncFor>,
+}
+
+/// What `hypersync.for` selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HypersyncFor {
+    /// Historical sync only; live indexing at the chain head stays on the `rpc`
+    /// endpoint. The default.
+    Backfill,
+    /// Historical sync and the chain head. rindexer subscribes to the endpoint's
+    /// `/height/sse` stream and waits (bounded) for HyperSync to ingest a block before
+    /// fetching its logs, so live ranges it serves come from root-validated blocks. RPC
+    /// still supplies the tip header and serves any range HyperSync cannot (stream
+    /// disconnected, wait timed out, query error).
+    Realtime,
 }
 
 /// Accepts both plain numbers and strings. The `hypersync` field deserializes through a
@@ -133,13 +153,182 @@ fn default_reorg_enabled() -> bool {
     true
 }
 
+/// Shared per-network tip-block log fetch: every live stream whose window ends at the chain tip
+/// takes its logs from one unfiltered `eth_getLogs` per block instead of issuing its own call.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharedTipLogsConfig {
+    /// `false` keeps the per-stream tip `eth_getLogs` path on this network.
+    #[serde(default = "default_shared_tip_logs_enabled")]
+    pub enabled: bool,
+
+    /// Budget, from the first observation of a head block, for a block whose header has a
+    /// non-zero logs bloom but answers empty.
+    #[serde(default = "default_shared_tip_logs_empty_retry_deadline_ms")]
+    pub empty_retry_deadline_ms: u64,
+
+    /// Recent tip blocks kept resident per network.
+    #[serde(default = "default_shared_tip_logs_cache_blocks")]
+    pub cache_blocks: usize,
+}
+
+impl Default for SharedTipLogsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_shared_tip_logs_enabled(),
+            empty_retry_deadline_ms: default_shared_tip_logs_empty_retry_deadline_ms(),
+            cache_blocks: default_shared_tip_logs_cache_blocks(),
+        }
+    }
+}
+
+fn default_shared_tip_logs_enabled() -> bool {
+    true
+}
+
+fn default_shared_tip_logs_empty_retry_deadline_ms() -> u64 {
+    7000
+}
+
+fn default_shared_tip_logs_cache_blocks() -> usize {
+    32
+}
+
+/// The RPC endpoints configured for a network.
+///
+/// Accepts either a single url string (the historic form) or a list of urls
+/// where the first entry is the primary endpoint and the rest are ordered
+/// fallbacks:
+///
+/// ```yaml
+/// rpc: https://mainnet.gateway.tenderly.co
+/// ```
+///
+/// ```yaml
+/// rpc:
+///   - ${ETH_RPC_PRIMARY}
+///   - ${ETH_RPC_FALLBACK}
+/// ```
+///
+/// A single url serializes back to the plain string form so existing
+/// manifests round-trip unchanged.
+///
+/// Individual urls are NOT checked for emptiness at parse time - Foundry
+/// imports leave non-local `CHAIN_<id>_RPC_URL` values empty, and those
+/// manifests must still parse so `validate_manifest_network_rpc_urls` can
+/// produce its actionable error. Only a structurally empty list is rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcUrls(Vec<String>);
+
+impl RpcUrls {
+    /// Create from a list of urls. Returns `None` when the list is empty.
+    pub fn try_new(urls: Vec<String>) -> Option<Self> {
+        if urls.is_empty() {
+            return None;
+        }
+        Some(Self(urls))
+    }
+
+    /// The primary (first) endpoint url.
+    pub fn primary(&self) -> &str {
+        &self.0[0]
+    }
+
+    /// All endpoint urls in failover order (primary first).
+    pub fn all(&self) -> &[String] {
+        &self.0
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, String> {
+        self.0.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for RpcUrls {
+    fn from(url: String) -> Self {
+        Self(vec![url])
+    }
+}
+
+impl From<&str> for RpcUrls {
+    fn from(url: &str) -> Self {
+        Self(vec![url.to_string()])
+    }
+}
+
+impl fmt::Display for RpcUrls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.join(", "))
+    }
+}
+
+impl Serialize for RpcUrls {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        // Keep the historic single-string form for single-endpoint networks
+        // so serialized manifests stay backwards compatible.
+        if self.0.len() == 1 {
+            serializer.serialize_str(&self.0[0])
+        } else {
+            self.0.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcUrls {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RpcUrlsVisitor;
+
+        impl<'de> Visitor<'de> for RpcUrlsVisitor {
+            type Value = RpcUrls;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an rpc url string or a non-empty list of rpc url strings")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<RpcUrls, E>
+            where
+                E: de::Error,
+            {
+                Ok(RpcUrls(vec![value.to_string()]))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<RpcUrls, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut urls = Vec::new();
+                while let Some(url) = seq.next_element::<String>()? {
+                    urls.push(url);
+                }
+                RpcUrls::try_new(urls)
+                    .ok_or_else(|| de::Error::custom("rpc must contain at least one url"))
+            }
+        }
+
+        deserializer.deserialize_any(RpcUrlsVisitor)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Network {
     pub name: String,
 
     pub chain_id: u64,
 
-    pub rpc: String,
+    pub rpc: RpcUrls,
 
     /// Poll the latest block at a defined frequency. It is recommended that this frequency be a
     /// multiple faster than the networks block time to ensure fast indexing.
@@ -195,6 +384,11 @@ pub struct Network {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reorg_handling: Option<ReorgHandlingConfig>,
+
+    /// Shared per-network tip-block log fetch. Omitted means enabled with the defaults of
+    /// [`SharedTipLogsConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_tip_logs: Option<SharedTipLogsConfig>,
 }
 
 #[cfg(feature = "reth")]
@@ -406,7 +600,7 @@ mod tests {
 
         assert_eq!(network.name, "ethereum");
         assert_eq!(network.chain_id, 1);
-        assert_eq!(network.rpc, "https://mainnet.gateway.tenderly.co");
+        assert_eq!(network.rpc.primary(), "https://mainnet.gateway.tenderly.co");
         assert_eq!(network.max_block_range, None);
         assert_eq!(network.compute_units_per_second, None);
         assert_eq!(network.block_poll_frequency, None);
@@ -461,6 +655,7 @@ mod tests {
         assert!(hypersync.url.is_none());
         assert!(hypersync.api_token.is_none());
         assert!(hypersync.max_block_range.is_none());
+        assert!(hypersync.r#for.is_none());
 
         let network: Network = serde_yaml::from_str(
             r#"
@@ -486,14 +681,109 @@ mod tests {
                 url: https://eth.hypersync.xyz
                 api_token: test-token
                 max_block_range: 100000
+                for: realtime
             "#,
         )
         .unwrap();
 
-        let hypersync = network.hypersync.expect("hypersync should be enabled");
+        let hypersync = network.hypersync.clone().expect("hypersync should be enabled");
         assert_eq!(hypersync.url.as_deref(), Some("https://eth.hypersync.xyz"));
         assert_eq!(hypersync.api_token.as_deref(), Some("test-token"));
         assert_eq!(hypersync.max_block_range, Some(U64::from(100000)));
+        assert_eq!(hypersync.r#for, Some(HypersyncFor::Realtime));
+
+        // Round-trips through the manifest writer (`rindexer add contract` etc.).
+        let yaml = serde_yaml::to_string(&network).unwrap();
+        assert!(yaml.contains("for: realtime"));
+
+        let network: Network = serde_yaml::from_str(
+            r#"
+            name: ethereum
+            chain_id: 1
+            rpc: https://mainnet.gateway.tenderly.co
+            hypersync:
+                for: backfill
+            "#,
+        )
+        .unwrap();
+        assert_eq!(network.hypersync.unwrap().r#for, Some(HypersyncFor::Backfill));
+    }
+
+    #[test]
+    fn test_network_shared_tip_logs_defaults() {
+        let network: Network = serde_yaml::from_str(
+            r#"
+            name: ethereum
+            chain_id: 1
+            rpc: https://mainnet.gateway.tenderly.co
+            "#,
+        )
+        .unwrap();
+
+        assert!(network.shared_tip_logs.is_none());
+        let yaml = serde_yaml::to_string(&network).unwrap();
+        assert!(!yaml.contains("shared_tip_logs"));
+
+        assert_eq!(
+            SharedTipLogsConfig::default(),
+            SharedTipLogsConfig { enabled: true, empty_retry_deadline_ms: 7000, cache_blocks: 32 }
+        );
+
+        let network: Network = serde_yaml::from_str(
+            r#"
+            name: ethereum
+            chain_id: 1
+            rpc: https://mainnet.gateway.tenderly.co
+            shared_tip_logs:
+                cache_blocks: 8
+            "#,
+        )
+        .unwrap();
+
+        let config = network.shared_tip_logs.expect("the stanza is parsed");
+        assert_eq!(
+            config,
+            SharedTipLogsConfig { enabled: true, empty_retry_deadline_ms: 7000, cache_blocks: 8 }
+        );
+
+        let network: Network = serde_yaml::from_str(
+            r#"
+            name: ethereum
+            chain_id: 1
+            rpc: https://mainnet.gateway.tenderly.co
+            shared_tip_logs:
+                enabled: false
+            "#,
+        )
+        .unwrap();
+
+        let config = network.shared_tip_logs.expect("the stanza is parsed");
+        assert_eq!(
+            config,
+            SharedTipLogsConfig { enabled: false, empty_retry_deadline_ms: 7000, cache_blocks: 32 }
+        );
+    }
+
+    /// A user manifest may set only `empty_retry_deadline_ms: 1500`.
+    /// That value is a YAML integer. `enabled` and `cache_blocks` stay at their defaults.
+    #[test]
+    fn shared_tip_logs_integer_deadline_keeps_other_defaults() {
+        let network: Network = serde_yaml::from_str(
+            r#"
+            name: ethereum
+            chain_id: 1
+            rpc: https://mainnet.gateway.tenderly.co
+            shared_tip_logs:
+                empty_retry_deadline_ms: 1500
+            "#,
+        )
+        .unwrap();
+
+        let config = network.shared_tip_logs.expect("the stanza is parsed");
+        assert_eq!(
+            config,
+            SharedTipLogsConfig { enabled: true, empty_retry_deadline_ms: 1500, cache_blocks: 32 }
+        );
     }
 
     #[test]
