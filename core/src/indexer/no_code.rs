@@ -3,7 +3,10 @@ use super::tables::{apply_table_operations, prepare_table_operations, PreparedTa
 use super::{
     cron_scheduler::{manifest_has_cron_tables, CronScheduler},
     native_transfer::{NATIVE_TRANSFER_ABI, NATIVE_TRANSFER_CONTRACT_NAME},
-    tables::{process_table_operations, ProgressCheckpointConfig, TableRuntime, TxMetadata},
+    tables::{
+        prepare_table_event_timestamps, process_table_operations, ProgressCheckpointConfig,
+        TableRuntime, TxMetadata,
+    },
 };
 #[cfg(feature = "clickhouse")]
 use crate::database::clickhouse::{
@@ -710,6 +713,21 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
                 indexed_count += 1;
             }
 
+            let run_table_ops = !params.tables.is_empty() && !table_events_data.is_empty();
+            let hydrated_table_events_data = if run_table_ops {
+                prepare_table_event_timestamps(
+                    &params.tables,
+                    params.event_info.abi_name(),
+                    &table_events_data,
+                    &params.providers,
+                )
+                .await?
+            } else {
+                None
+            };
+            let table_events_data =
+                hydrated_table_events_data.as_deref().unwrap_or(&table_events_data);
+
             // Atomic-cursor eligibility: ONLY when Postgres is the SOLE raw-event
             // sink. With ClickHouse/CSV alongside, committing the cursor at the PG
             // write would turn their crash-recovery from at-least-once into silent
@@ -767,8 +785,6 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
             //   semantics).
             // Streams/chat run after either arm and deliberately never propagate
             // errors (see the stream error arm below).
-            let run_table_ops = !params.tables.is_empty() && !table_events_data.is_empty();
-
             #[cfg(not(feature = "postgres"))]
             let atomic_pg_cursor = false;
             match atomic_pg_cursor {
@@ -779,7 +795,7 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
                     match prepare_table_operations(
                         &params.tables,
                         params.event_info.abi_name(),
-                        &table_events_data,
+                        table_events_data,
                         params.providers.clone(),
                         &params.constants,
                         &params.multicall_addresses,
@@ -1026,11 +1042,11 @@ params.postgres.clone(),
                     if let Err(e) = process_table_operations(
                         &params.tables,
                         params.event_info.abi_name(),
-                        &table_events_data,
+                        table_events_data,
                         #[cfg(feature = "postgres")]
-params.postgres.clone(),
+                        params.postgres.clone(),
                         #[cfg(feature = "clickhouse")]
-params.clickhouse.clone(),
+                        params.clickhouse.clone(),
                         params.providers.clone(),
                         &params.constants,
                         &params.multicall_addresses,

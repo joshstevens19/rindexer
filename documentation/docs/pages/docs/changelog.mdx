@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: custom-table operations that reference `$rindexer_block_timestamp` now hydrate missing log timestamps before any sink writes and, when the timestamp still cannot be fetched, retry that batch with backoff instead of writing `NULL` or zero. Progress stays on the failed range until the retry succeeds, including when a later batch has already been fetched.
 - fix: a cron entry with `block_interval: 0` is now rejected at startup with `Cron entry in table '<table>' has 'block_interval: 0'` — previously the historical cron sync never moved past `start_block`, re-running the operations on the same block in an endless loop (and never reaching `end_block` or live mode). Configs that set `block_interval: 0` now fail to start; use `1` (the default) to run on every block
 - fix: live indexing no longer stalls after a bloom skip passes a retry ceiling or requests blocks beyond the current head on retry
 - fix: chat `template_inline` placeholders now insert string values as they are — a `"` in an event string was dropped and leaked its escaping backslash, `\` was doubled and new lines showed up as a literal `\n`

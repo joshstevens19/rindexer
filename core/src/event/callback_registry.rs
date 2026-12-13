@@ -574,7 +574,9 @@ where
 mod tests {
     use super::*;
     use alloy::network::AnyRpcBlock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
+    use tokio::time::timeout;
 
     fn sample_notification() -> ReorgNotification {
         ReorgNotification {
@@ -583,6 +585,76 @@ mod tests {
             detection_block: 105,
             invalidated_tx_hashes: vec![TxHash::from([0xab; 32])],
         }
+    }
+
+    /// A missing block timestamp is a normal callback error. The retry loop must keep
+    /// trying it with backoff instead of returning on the first failure: a one-shot
+    /// return lets the next batch advance `last_synced` past the unresolved range.
+    #[tokio::test(start_paused = true)]
+    async fn missing_timestamp_callback_errors_retry_with_backoff() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let id = "timestamp-retry-test".to_string();
+
+        let result = timeout(
+            Duration::from_secs(5),
+            trigger_event(
+                &id,
+                vec![()],
+                move |_| {
+                    let attempt = callback_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        if attempt == 0 {
+                            Err(
+                                "block_timestamp unavailable for block 101 on test-network after RPC prefetch"
+                                    .to_string(),
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    })
+                },
+                || "timestamp-retry-test".to_string(),
+                "timestamp-topic",
+            ),
+        )
+        .await
+        .expect("a missing timestamp should be retried with backoff, not returned immediately");
+
+        assert!(result.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ordinary_callback_errors_still_retry() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let id = "retry-test".to_string();
+
+        let result = timeout(
+            Duration::from_secs(1),
+            trigger_event(
+                &id,
+                vec![()],
+                move |_| {
+                    let attempt = callback_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        if attempt == 0 {
+                            Err("transient failure".to_string())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                },
+                || "retry-test".to_string(),
+                "retry-topic",
+            ),
+        )
+        .await
+        .expect("ordinary callback errors should continue to use the retry loop");
+
+        assert!(result.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     // ======================================================================
