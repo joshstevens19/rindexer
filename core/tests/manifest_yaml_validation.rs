@@ -320,6 +320,65 @@ fn read_manifest_rejects_unknown_event_field_in_if_condition() {
     assert!(err.contains("amount"), "{err}");
 }
 
+fn historical_cron_table_manifest(block_interval: &str) -> String {
+    format!(
+        r#"
+name: coverage
+project_type: no-code
+networks:
+  - name: mainnet
+    chain_id: 1
+    rpc: http://localhost:8545
+contracts:
+  - name: Token
+    details:
+      - network: mainnet
+        address: "0x0000000000000000000000000000000000000001"
+    abi: ./abis/token.json
+    tables:
+      - name: snapshots
+        columns:
+          - name: block
+            type: uint64
+        cron:
+          - start_block: 100
+            end_block: 200
+            block_interval: {block_interval}
+            operations:
+              - type: insert
+                set:
+                  - column: block
+                    action: set
+                    value: $rindexer_block_number
+"#
+    )
+}
+
+#[test]
+fn read_manifest_accepts_positive_cron_block_interval() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    write_abi(temp_dir.path());
+    let path = manifest_path(temp_dir.path());
+    fs::write(&path, historical_cron_table_manifest("10")).expect("manifest writes");
+
+    read_manifest(&path).expect("block_interval of 10 is valid");
+}
+
+#[test]
+fn read_manifest_rejects_zero_cron_block_interval() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    write_abi(temp_dir.path());
+    let path = manifest_path(temp_dir.path());
+    fs::write(&path, historical_cron_table_manifest("0")).expect("manifest writes");
+
+    let err = read_manifest(&path)
+        .expect_err("block_interval 0 never advances the historical sync")
+        .to_string();
+
+    assert!(err.contains("block_interval"), "{err}");
+    assert!(err.contains("snapshots"), "{err}");
+}
+
 #[test]
 fn write_manifest_round_trips_manifest_to_yaml_file() {
     let temp_dir = tempfile::tempdir().expect("tempdir");

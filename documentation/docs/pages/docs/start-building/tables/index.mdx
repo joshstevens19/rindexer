@@ -1503,7 +1503,7 @@ tables:
 |-------|----------|-------------|
 | `start_block` | Yes (for historical) | Block number to begin historical sync from |
 | `end_block` | No | Block number to stop at. If omitted, syncs to latest then continues live |
-| `block_interval` | No | How many blocks between each execution. Default: `1` (every block) |
+| `block_interval` | No | How many blocks between each execution. Must be at least `1`. Default: `1` (every block) |
 
 #### Behavior
 
