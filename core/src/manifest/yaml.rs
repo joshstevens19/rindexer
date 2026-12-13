@@ -278,6 +278,9 @@ pub enum ValidateManifestError {
     )]
     CronMissingSchedule(String),
 
+    #[error("Cron entry in table '{0}' has 'block_interval: 0'. It must be at least 1 (the default, every block).")]
+    InvalidCronBlockInterval(String),
+
     #[error("Cron network '{0}' in table '{1}' for contract '{2}' not found in contract details.")]
     CronNetworkNotFound(String, String, String),
 
@@ -755,6 +758,13 @@ fn validate_manifest(
                                     ));
                                 }
                             }
+                        }
+
+                        // A block_interval of 0 would never advance the historical sync
+                        if cron.block_interval.is_some_and(|b| b.is_zero()) {
+                            return Err(ValidateManifestError::InvalidCronBlockInterval(
+                                table.name.clone(),
+                            ));
                         }
 
                         // Validate network if specified
