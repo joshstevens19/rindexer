@@ -192,7 +192,6 @@ use std::{
 use tokio::sync::RwLock;
 #[cfg(feature = "postgres")]
 use tokio_postgres::Transaction as PgTransaction;
-use crate::event::callback_registry::terminal_event_callback_error;
 use tracing::{debug, info, warn};
 
 /// Configuration for tracking and checkpointing progress during table operations.
@@ -3566,6 +3565,9 @@ fn operation_needs_block_timestamp(operation: &TableOperation) -> bool {
 
 /// Resolves timestamp metadata before any sink writes run for this callback.
 ///
+/// A miss after prefetch is a normal callback error, same as a `timestamp: true` table
+/// whose built-in column cannot be filled. The callback retry loop keeps trying it with
+/// backoff, and progress is not advanced past the batch until resolution succeeds.
 /// Returning `None` avoids cloning event data when no matching table operation needs a timestamp.
 pub async fn prepare_table_event_timestamps(
     tables: &[TableRuntime],
@@ -3597,7 +3599,7 @@ pub async fn prepare_table_event_timestamps(
         return Err("Shutdown requested".to_string());
     }
 
-    hydrate_block_timestamps(events_data).await.map(Some).map_err(terminal_event_callback_error)
+    hydrate_block_timestamps(events_data).await.map(Some)
 }
 
 /// One custom-table operation with its rows fully resolved, ready to be written.

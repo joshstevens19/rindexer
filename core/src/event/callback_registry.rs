@@ -151,16 +151,6 @@ impl EventResult {
 
 pub type EventCallbackResult<T> = Result<T, String>;
 
-const TERMINAL_EVENT_CALLBACK_ERROR_PREFIX: &str = "[rindexer:terminal-callback] ";
-
-/// Marks an error as terminal for the current callback invocation.
-///
-/// The indexing loop may fetch the uncommitted range again later, but the callback registry must
-/// not spin forever on configuration or data failures that its local retry cannot repair.
-pub fn terminal_event_callback_error(message: impl AsRef<str>) -> String {
-    format!("{}{}", TERMINAL_EVENT_CALLBACK_ERROR_PREFIX, message.as_ref())
-}
-
 pub type EventCallbackType =
     Arc<dyn Fn(Vec<EventResult>) -> BoxFuture<'static, EventCallbackResult<()>> + Send + Sync>;
 pub type TraceCallbackType =
@@ -566,13 +556,6 @@ where
                     info!("Detected shutdown, stopping event trigger");
                     return Err(e);
                 }
-                if let Some(message) = e.strip_prefix(TERMINAL_EVENT_CALLBACK_ERROR_PREFIX) {
-                    error!(
-                        "{} Event processing failed with a terminal callback error - id: {} - topic_id: {}. Not retrying this callback invocation. Error: {}",
-                        info_log_name(), id, event_identifier, message
-                    );
-                    return Err(message.to_string());
-                }
                 attempts += 1;
                 error!(
                     "{} Event processing failed - id: {} - topic_id: {}. Retrying... (attempt {}). Error: {}",
@@ -604,32 +587,42 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn terminal_callback_errors_are_not_retried() {
+    /// A missing block timestamp is a normal callback error. The retry loop must keep
+    /// trying it with backoff instead of returning on the first failure: a one-shot
+    /// return lets the next batch advance `last_synced` past the unresolved range.
+    #[tokio::test(start_paused = true)]
+    async fn missing_timestamp_callback_errors_retry_with_backoff() {
         let calls = Arc::new(AtomicUsize::new(0));
         let callback_calls = Arc::clone(&calls);
-        let id = "terminal-test".to_string();
+        let id = "timestamp-retry-test".to_string();
 
         let result = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             trigger_event(
                 &id,
                 vec![()],
                 move |_| {
-                    callback_calls.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async {
-                        Err(terminal_event_callback_error("timestamp resolution exhausted"))
+                    let attempt = callback_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        if attempt == 0 {
+                            Err(
+                                "block_timestamp unavailable for block 101 on test-network after RPC prefetch"
+                                    .to_string(),
+                            )
+                        } else {
+                            Ok(())
+                        }
                     })
                 },
-                || "terminal-test".to_string(),
-                "terminal-topic",
+                || "timestamp-retry-test".to_string(),
+                "timestamp-topic",
             ),
         )
         .await
-        .expect("terminal callback error should return without entering the retry loop");
+        .expect("a missing timestamp should be retried with backoff, not returned immediately");
 
-        assert_eq!(result.unwrap_err(), "timestamp resolution exhausted");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(result.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

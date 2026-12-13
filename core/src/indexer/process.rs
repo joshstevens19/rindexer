@@ -1455,4 +1455,286 @@ mod tests {
         .expect("live pass");
         assert_eq!(delivered_log_blocks(&reported), vec![N + 2]);
     }
+
+    /// A custom-table batch that cannot resolve `$rindexer_block_timestamp` must not let a
+    /// later successful or empty batch advance `last_synced` past it. The miss is a normal
+    /// callback error, so the retry loop holds the callback permit until a later attempt
+    /// succeeds; only then does progress move, through the failed range and on to the
+    /// following batch. A terminal error would return immediately, skip that range's
+    /// checkpoint, and let the empty batch commit a higher block.
+    #[tokio::test(start_paused = true)]
+    async fn timestamp_miss_does_not_let_a_later_batch_advance_last_synced() {
+        use crate::events::{RindexerEventEmitter, RindexerEventStream};
+        use crate::indexer::tables::{prepare_table_event_timestamps, TableRuntime, TxMetadata};
+        use crate::manifest::contract::{
+            OperationType, SetAction, SetColumn, Table, TableEventMapping, TableOperation,
+        };
+        use crate::provider::mock::{LogsHoldGate, MockChainProvider};
+        use crate::RindexerEvent;
+        use alloy::{
+            network::{AnyHeader, AnyRpcBlock, AnyRpcHeader},
+            primitives::{Address, Bytes},
+            rpc::types::{Block, BlockTransactions, Log},
+        };
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicUsize;
+        use tokio_util::sync::CancellationToken;
+
+        const START: u64 = 100;
+        const LOG_BLOCK: u64 = 101;
+        const END: u64 = 103;
+        // Far past the historic end so the last checkpoint still emits
+        // `BlockIndexingCompleted` instead of being filtered out as Completed.
+        const PROGRESS_HORIZON: u64 = 10_000;
+        const EVENT_ID: &str = "timestamp-pipeline";
+
+        let timestamped = AnyRpcBlock::new(
+            Block::new(
+                AnyRpcHeader::from_sealed(
+                    AnyHeader { number: LOG_BLOCK, timestamp: 1_700_000_101, ..Default::default() }
+                        .seal(B256::repeat_byte(3)),
+                ),
+                BlockTransactions::Full(vec![]),
+            )
+            .into(),
+        );
+        let chain_blocks = (START..=END)
+            .map(|number| {
+                AnyRpcBlock::new(
+                    Block::new(
+                        AnyRpcHeader::from_sealed(
+                            AnyHeader { number, ..Default::default() }.seal(B256::repeat_byte(3)),
+                        ),
+                        BlockTransactions::Full(vec![]),
+                    )
+                    .into(),
+                )
+            })
+            .collect();
+        let log = Log {
+            inner: alloy::primitives::Log {
+                address: Address::ZERO,
+                data: alloy::primitives::LogData::new_unchecked(vec![], Bytes::new()),
+            },
+            block_hash: Some(B256::repeat_byte(1)),
+            block_number: Some(LOG_BLOCK),
+            block_timestamp: None,
+            transaction_hash: Some(B256::repeat_byte(2)),
+            transaction_index: Some(0),
+            log_index: Some(0),
+            removed: false,
+        };
+        let gate = Arc::new(LogsHoldGate::new());
+        // The first timestamp fetch misses. The retry finds the block. Extra copies
+        // cover any additional batch read during the retry.
+        let provider = Arc::new(
+            MockChainProvider::new(1)
+                .with_block_number(PROGRESS_HORIZON)
+                .with_max_block_range(0)
+                .with_blocks(chain_blocks)
+                .with_logs(vec![log])
+                .with_block_batches(vec![
+                    vec![],
+                    vec![timestamped.clone()],
+                    vec![timestamped.clone()],
+                    vec![timestamped],
+                ])
+                .with_logs_hold_after(LOG_BLOCK, Arc::clone(&gate)),
+        );
+        let provider_dyn: Arc<dyn ChainProvider> = Arc::clone(&provider) as Arc<dyn ChainProvider>;
+
+        let table = TableRuntime::new(
+            Table {
+                name: "observed".to_string(),
+                global: false,
+                cross_chain: false,
+                columns: vec![],
+                events: vec![TableEventMapping {
+                    event: "TestEvent".to_string(),
+                    iterate: vec![],
+                    operations: vec![TableOperation {
+                        operation_type: OperationType::Insert,
+                        where_clause: HashMap::new(),
+                        if_condition: None,
+                        filter: None,
+                        set: vec![SetColumn {
+                            column: "observed_at".to_string(),
+                            action: SetAction::Set,
+                            value: Some("$rindexer_block_timestamp".to_string()),
+                        }],
+                    }],
+                }],
+                cron: None,
+                timestamp: false,
+                database: None,
+            },
+            "test-indexer",
+            "test-contract",
+        );
+        let tables = Arc::new(vec![table]);
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let network_contract = crate::event::contract_setup::NetworkContract {
+            id: "test-network-contract".to_string(),
+            network: "test-network".to_string(),
+            indexing_contract_setup: crate::event::contract_setup::IndexingContractSetup::Address(
+                crate::event::contract_setup::AddressDetails {
+                    address: alloy::rpc::types::ValueOrArray::Value(Address::ZERO),
+                    indexed_filters: None,
+                },
+            ),
+            cached_provider: Arc::clone(&provider_dyn),
+            block_clock: crate::blockclock::BlockClock::new(None, None, Arc::clone(&provider_dyn)),
+            decoder: Arc::new(|_, _| Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>),
+            start_block: Some(U64::from(START)),
+            end_block: Some(U64::from(PROGRESS_HORIZON)),
+            disable_logs_bloom_checks: true,
+        };
+
+        let mut providers = HashMap::new();
+        providers.insert("test-network".to_string(), Arc::clone(&provider_dyn));
+        let providers = Arc::new(providers);
+
+        let callback_attempts = Arc::clone(&attempts);
+        let callback_gate = Arc::clone(&gate);
+        let callback_providers = Arc::clone(&providers);
+        let callback_tables = Arc::clone(&tables);
+        let mut registry = crate::event::callback_registry::EventCallbackRegistry::new();
+        let event_info = crate::event::callback_registry::EventCallbackRegistryInformation {
+            id: EVENT_ID.to_string(),
+            indexer_name: "test-indexer".to_string(),
+            topic_id: B256::ZERO,
+            event_name: "TestEvent".to_string(),
+            index_event_in_order: true,
+            contract: crate::event::contract_setup::ContractInformation {
+                name: "test-contract".to_string(),
+                details: vec![network_contract.clone()],
+                abi: crate::types::single_or_array::StringOrArray::Single(String::new()),
+                reorg_safe_distance: None,
+            },
+            callback: Arc::new(move |results: Vec<EventResult>| {
+                let attempts = Arc::clone(&callback_attempts);
+                let gate = Arc::clone(&callback_gate);
+                let providers = Arc::clone(&callback_providers);
+                let tables = Arc::clone(&callback_tables);
+                Box::pin(async move {
+                    // Let the following empty range be fetched while this batch is still
+                    // failing, which is when a terminal error would checkpoint past it.
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        gate.release();
+                    }
+                    let events_data: Vec<_> = results
+                        .iter()
+                        .map(|result| {
+                            let tx = &result.tx_information;
+                            (
+                                Vec::new(),
+                                tx.network.clone(),
+                                TxMetadata {
+                                    block_number: tx.block_number,
+                                    block_timestamp: tx.block_timestamp,
+                                    tx_hash: tx.transaction_hash,
+                                    block_hash: tx.block_hash,
+                                    contract_address: tx.address,
+                                    log_index: tx.log_index,
+                                    tx_index: tx.transaction_index,
+                                },
+                            )
+                        })
+                        .collect();
+                    prepare_table_event_timestamps(&tables, "TestEvent", &events_data, &providers)
+                        .await?;
+                    Ok(())
+                })
+            }),
+            tables: Arc::clone(&tables),
+            reorg_sender: None,
+            streams_clients: Arc::new(None),
+            providers: Arc::clone(&providers),
+            constants: Arc::new(HashMap::new()),
+            multicall_addresses: Arc::new(HashMap::new()),
+        };
+
+        let stream = RindexerEventStream::new();
+        let mut checkpoints = stream.subscribe();
+        let progress = crate::indexer::IndexingEventsProgressState::monitor(
+            std::slice::from_ref(&event_info),
+            &[],
+            Some(RindexerEventEmitter::from_stream(stream)),
+        )
+        .await;
+        registry.register_event(event_info);
+
+        let config = EventProcessingConfig::ContractEventProcessing(
+            crate::event::config::ContractEventProcessingConfig {
+                id: EVENT_ID.to_string(),
+                project_path: PathBuf::new(),
+                indexer_name: "test-indexer".to_string(),
+                contract_name: "test-contract".to_string(),
+                topic_id: B256::ZERO,
+                event_name: "TestEvent".to_string(),
+                config: crate::manifest::config::Config {
+                    callback_concurrency: Some(1),
+                    ..crate::manifest::config::Config::default()
+                },
+                network_contract: Arc::new(network_contract),
+                timestamps: false,
+                start_block: U64::from(START),
+                end_block: U64::from(END),
+                registry: Arc::new(registry),
+                progress: Arc::clone(&progress),
+                #[cfg(feature = "postgres")]
+                postgres: None,
+                #[cfg(feature = "clickhouse")]
+                clickhouse: None,
+                csv_details: None,
+                stream_last_synced_block_file_path: None,
+                index_event_in_order: true,
+                live_indexing: false,
+                indexing_distance_from_head: U64::ZERO,
+                cancel_token: CancellationToken::new(),
+                tables: Arc::clone(&tables),
+                reorg_sender: None,
+                streams_clients: Arc::new(None),
+                contract_abi: None,
+                providers,
+                constants: Arc::new(HashMap::new()),
+                multicall_addresses: Arc::new(HashMap::new()),
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(10), process_non_blocking_event(config, None, None))
+            .await
+            .expect("timestamp retry should finish; a hang means the later batch or the retry never completed")
+            .expect("historic pass");
+
+        let mut checkpointed = Vec::new();
+        while let Ok(event) = checkpoints.try_recv() {
+            if let RindexerEvent::BlockIndexingCompleted { block_number, .. } = event {
+                checkpointed.push(block_number);
+            }
+        }
+
+        let failed_at = checkpointed.iter().position(|block| *block == LOG_BLOCK).unwrap_or_else(
+            || panic!("unresolved timestamp range {LOG_BLOCK} was never checkpointed: {checkpointed:?}"),
+        );
+        assert!(
+            checkpointed[..failed_at].iter().all(|block| *block <= LOG_BLOCK),
+            "last_synced advanced past the unresolved timestamp range: {checkpointed:?}"
+        );
+        assert!(
+            checkpointed.iter().any(|block| *block > LOG_BLOCK),
+            "the following batch should checkpoint after the retried range, got {checkpointed:?}"
+        );
+        assert_eq!(
+            progress.last_synced_block(1, EVENT_ID).await,
+            Some(U64::from(END)),
+            "progress should reach the end of the range once the retry succeeds"
+        );
+        assert!(
+            attempts.load(Ordering::SeqCst) >= 2,
+            "timestamp resolution must be retried with backoff, attempts={}",
+            attempts.load(Ordering::SeqCst)
+        );
+    }
 }

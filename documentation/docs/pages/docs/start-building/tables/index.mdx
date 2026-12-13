@@ -719,9 +719,10 @@ value: $rindexer_tx_index          # Transaction index in block
 Setting `timestamp: true` adds the built-in `rindexer_block_timestamp` column. You can also map
 `$rindexer_block_timestamp` to a differently named custom column without enabling the built-in
 column. When log metadata does not include the timestamp, rindexer fetches it before evaluating
-the table operation or writing to any configured sink. If resolution still fails after the
-provider's retry budget, rindexer leaves progress unadvanced so the range can be retried safely
-instead of writing a missing value.
+the table operation or writing to any configured sink. If the timestamp still cannot be
+resolved, the batch fails and rindexer retries it with backoff — the same path a
+`timestamp: true` table uses — and does not advance progress past that range or write the
+missing value as `NULL` or zero.
 See [timestamp](#timestamp) for details.
 :::
 

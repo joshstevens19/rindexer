@@ -391,6 +391,14 @@ impl IndexingEventsProgressState {
             block: new_last_synced_block,
         })
     }
+
+    /// In-memory checkpoint for one event. Test-only so pipeline tests can assert a
+    /// failed batch is not skipped by a later one.
+    #[cfg(test)]
+    pub async fn last_synced_block(&self, chain_id: u64, id: &str) -> Option<U64> {
+        let events = self.events.lock().await;
+        events.get(&progress_key(chain_id, id)).map(|event| event.last_synced_block)
+    }
 }
 
 #[cfg(test)]
