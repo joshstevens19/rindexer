@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{GENERATED_ALLOW_ATTRS, GENERATED_FILE_HEADER};
+use super::{
+    generate_bulk_write_code, GENERATED_ALLOW_ATTRS, GENERATED_FILE_HEADER, TRANSACTION_HINT,
+};
 use crate::{
     abi::{
         ABIInput, ABIItem, CreateCsvFileForEvent, EventInfo, GenerateAbiPropertiesType,
@@ -843,6 +845,9 @@ use super::super::super::typings::{indexer_name_formatted}::events::{handler_reg
         }
 
         let mut postgres_write = String::new();
+        // CSV rows are built (`csv_write` above): they are appended in the
+        // Postgres transaction.
+        let csv_rows = !storage.csv_disable_create_headers();
 
         // this checks storage enabled as well
         if !storage.postgres_disable_create_tables() {
@@ -887,57 +892,30 @@ use super::super::super::typings::{indexer_name_formatted}::events::{handler_reg
                         postgres_bulk_data.push(data);
                     }}
 
-                    {csv_bulk_insert}
-
                     if postgres_bulk_data.is_empty() {{
                         return Ok(());
                     }}
 
-                    let result = context
-                        .database
-                        .insert_bulk(
-                            "{table_name}",
-                            &[{columns_names}],
-                            &postgres_bulk_data,
-                        )
-                        .await;
-
-                    if let Err(e) = result {{
-                        rindexer_error!("{event_type_name}::{handler_name} inserting bulk data: {{:?}}", e);
-                        return Err(e.to_string());
-                    }}
+                    {insert_call}
                 "#,
-                table_name =
-                    generate_event_table_full_name(indexer_name, contract_name, &event.name),
-                handler_name = event.name,
-                event_type_name = event_type_name,
-                columns_names = generate_column_names_only_with_base_properties(&event.inputs)
-                    .iter()
-                    .map(|item| format!("\"{item}\".to_string()"))
-                    .collect::<Vec<String>>()
-                    .join(", "),
+                insert_call = generate_bulk_write_code(
+                    &format!("{event_type_name}::{}", event.name),
+                    &generate_event_table_full_name(indexer_name, contract_name, &event.name),
+                    &format!(
+                        "&[{}]",
+                        generate_column_names_only_with_base_properties(&event.inputs)
+                            .iter()
+                            .map(|item| format!("\"{item}\".to_string()"))
+                            .collect::<Vec<String>>()
+                            .join(", ")
+                    ),
+                    csv_rows,
+                    TRANSACTION_HINT,
+                ),
                 data = data,
                 csv_write = csv_write,
-                csv_bulk_data = if storage.csv_enabled() {
-                    "let mut csv_bulk_data: Vec<Vec<String>> = vec![];"
-                } else {
-                    ""
-                },
-                csv_bulk_insert = if storage.csv_enabled() {
-                    format!(
-                        r#"if !csv_bulk_data.is_empty() {{
-                        let csv_result = context.csv.append_bulk(csv_bulk_data).await;
-                        if let Err(e) = csv_result {{
-                            rindexer_error!("{event_type_name}::{handler_name} inserting csv data: {{:?}}", e);
-                            return Err(e.to_string());
-                        }}
-                    }}"#,
-                        event_type_name = event_type_name,
-                        handler_name = event.name
-                    )
-                } else {
-                    "".to_string()
-                }
+                csv_bulk_data =
+                    if csv_rows { "let mut csv_bulk_data: Vec<Vec<String>> = vec![];" } else { "" },
             );
         }
 
@@ -1027,6 +1005,51 @@ use super::super::super::typings::{indexer_name_formatted}::events::{handler_reg
 
 #[cfg(test)]
 mod tests {
+    use super::generate_trace_handlers;
+    use crate::{
+        generator::{
+            tests::{assert_postgres_then_csv_in_one_transaction, code_only},
+            TRANSACTION_HINT,
+        },
+        manifest::storage::Storage,
+    };
+
+    fn generated_handlers(storage_yaml: &str) -> String {
+        let storage: Storage = serde_yaml::from_str(storage_yaml).expect("storage yaml");
+        generate_trace_handlers("TestIndexer", "EthTransfers", &storage)
+            .expect("generate handlers")
+            .as_string()
+    }
+
+    #[test]
+    fn csv_alongside_postgres_writes_both_in_one_transaction() {
+        let code = generated_handlers(
+            "postgres:\n  enabled: true\ncsv:\n  enabled: true\n  path: ./generated_csv",
+        );
+        assert!(!code.contains(TRANSACTION_HINT), "the transaction is already emitted:\n{code}");
+        assert_postgres_then_csv_in_one_transaction(&code);
+    }
+
+    #[test]
+    fn postgres_only_keeps_the_plain_insert_with_a_transaction_hint() {
+        let code = generated_handlers("postgres:\n  enabled: true");
+        let insert = code_only(&code).contains("context.database.insert_bulk(");
+        assert!(insert, "expected the insert:\n{code}");
+        assert!(!code_only(&code).contains(".transaction("), "one insert needs none:\n{code}");
+        assert!(code.contains(TRANSACTION_HINT), "expected the transaction hint:\n{code}");
+    }
+
+    #[test]
+    fn csv_without_rows_keeps_the_plain_insert() {
+        let code = generated_handlers(
+            "postgres:\n  enabled: true\ncsv:\n  enabled: true\n  path: ./generated_csv\n  disable_create_headers: true",
+        );
+        let insert = code_only(&code).contains("context.database.insert_bulk(");
+        assert!(insert, "expected the insert:\n{code}");
+        assert!(!code_only(&code).contains(".transaction("), "no csv rows, no tx:\n{code}");
+        assert!(!code.contains("csv_bulk_data"), "no csv rows are built:\n{code}");
+    }
+
     #[test]
     fn trace_bindings_template_uses_dyn_chain_provider() {
         let source = include_str!("trace_bindings.rs");

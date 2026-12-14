@@ -14,6 +14,68 @@ pub(crate) fn csv_path(path: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(path.strip_prefix("./").unwrap_or(path))
 }
 
+/// Hint above the plain Postgres insert of a generated handler.
+pub(crate) const TRANSACTION_HINT: &str = "// More writes in this handler? Do them and this insert as `tx.insert_bulk(...)` / `tx.execute(...)`\n// inside `context.database.transaction(async |tx| ...)`, so a retried batch does not repeat\n// the writes that already succeeded.\n";
+
+/// The write step of a generated handler: bulk insert `postgres_bulk_data`
+/// into `table_name`. With `with_csv`, the CSV append follows the insert inside
+/// one Postgres transaction: a failed insert never reaches the CSV file, and a
+/// failed CSV append rolls the insert back, so rindexer's retry does not insert
+/// the rows twice (rows the append wrote before failing stay in the file).
+/// `context.database` must be a
+/// `PostgresClient` when `with_csv` is set. Any failed write is logged as
+/// `inserting bulk data`, as with the plain insert, so the line still appears
+/// when no connection can be had or `COMMIT` fails.
+pub(crate) fn generate_bulk_write_code(
+    log_prefix: &str,
+    table_name: &str,
+    columns: &str,
+    with_csv: bool,
+    hint: &str,
+) -> String {
+    if with_csv {
+        format!(
+            r#"let result = context
+                .database
+                .transaction(async |tx| {{
+                    tx.insert_bulk("{table_name}", {columns}, &postgres_bulk_data).await?;
+
+                    if !csv_bulk_data.is_empty() {{
+                        let csv_result = context.csv.append_bulk(csv_bulk_data).await;
+                        if let Err(e) = csv_result {{
+                            rindexer_error!("{log_prefix} inserting csv data: {{:?}}", e);
+                            return Err(e.to_string());
+                        }}
+                    }}
+
+                    Ok(())
+                }})
+                .await;
+
+            if let Err(e) = result {{
+                rindexer_error!("{log_prefix} inserting bulk data: {{:?}}", e);
+                return Err(e);
+            }}"#
+        )
+    } else {
+        format!(
+            r#"{hint}let result = context
+                .database
+                .insert_bulk(
+                    "{table_name}",
+                    {columns},
+                    &postgres_bulk_data,
+                )
+                .await;
+
+            if let Err(e) = result {{
+                rindexer_error!("{log_prefix} inserting bulk data: {{:?}}", e);
+                return Err(e.to_string());
+            }}"#
+        )
+    }
+}
+
 /// Header for generated files. Emitted once at the top of each generated `.rs` file.
 pub(crate) const GENERATED_FILE_HEADER: &str = "\
 // THIS IS A GENERATED FILE. DO NOT MODIFY MANUALLY.
@@ -25,9 +87,43 @@ pub(crate) const GENERATED_FILE_HEADER: &str = "\
 pub(crate) const GENERATED_ALLOW_ATTRS: &str = "#![allow(non_camel_case_types, clippy::enum_variant_names, clippy::too_many_arguments, clippy::upper_case_acronyms, clippy::type_complexity, dead_code)]";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::csv_path;
     use std::path::PathBuf;
+
+    /// `code` without comment lines or whitespace, so assertions see only the
+    /// emitted calls (the hint comment names them too) in any formatting.
+    pub(crate) fn code_only(code: &str) -> String {
+        code.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
+            .collect()
+    }
+
+    /// The generated handler writes Postgres first and then CSV, both inside one
+    /// transaction, appends CSV nowhere else, fails the transaction on either
+    /// error, and logs and returns a failed transaction as `inserting bulk data`.
+    pub(crate) fn assert_postgres_then_csv_in_one_transaction(code: &str) {
+        let code = code_only(code);
+        // position of the first `needle` at or after `from`
+        let at = |from: usize, needle: &str| {
+            from + code[from..].find(needle).unwrap_or_else(|| panic!("no {needle}:\n{code}"))
+        };
+        let transaction = at(0, ".transaction(async|tx|{");
+        let insert = at(transaction, "tx.insert_bulk(");
+        assert!(code[..at(insert, ";")].ends_with(".await?"), "insert error not returned:\n{code}");
+        let csv = at(insert, "context.csv.append_bulk(");
+        let csv_failed = at(csv, "returnErr(e.to_string());");
+        // nothing inside the closure ends in `}).await;`
+        let transaction_end = at(transaction, "}).await;");
+        assert!(csv_failed < transaction_end, "csv append not inside the transaction:\n{code}");
+        let failure_log = at(transaction_end, "insertingbulkdata");
+        let log_end = at(failure_log, ";") + 1;
+        assert!(code[log_end..].starts_with("returnErr(e);}"), "failure not returned:\n{code}");
+        assert_eq!(code.matches("insertingbulkdata").count(), 1, "one failure log:\n{code}");
+        assert_eq!(code.matches("append_bulk(").count(), 1, "csv appended elsewhere:\n{code}");
+        assert_eq!(code.matches(".insert_bulk(").count(), 1, "inserted elsewhere:\n{code}");
+    }
 
     #[test]
     fn csv_path_tolerates_missing_dot_slash() {

@@ -33,7 +33,7 @@ use rindexer::{
         },
         contract_setup::ContractInformation,
     },
-    EthereumSqlTypeWrapper, FutureExt, PostgresClient, StringOrArray,
+    AsyncCsvAppender, EthereumSqlTypeWrapper, FutureExt, PostgresClient, StringOrArray,
 };
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
@@ -200,6 +200,78 @@ async fn retried_handler_in_a_transaction_does_not_duplicate_its_first_insert() 
             n as i64,
             "{n}-row batch: the retry re-inserted the rows the failed attempt had already written"
         );
+    }
+}
+
+/// The write step rindexer generates when CSV and Postgres are both enabled
+/// (`generate_bulk_write_code`): the Postgres insert, then the CSV append,
+/// inside one transaction. Whichever of the two fails once, the retry leaves
+/// the batch in each sink exactly once:
+/// - `balances` rejects its first insert: an append before the insert would
+///   reach the CSV file on both attempts.
+/// - the CSV directory is missing on the first attempt: an insert committed
+///   outside the transaction would reach `transfers` on both attempts.
+#[tokio::test]
+async fn generated_csv_and_postgres_handler_does_not_duplicate_on_retry() {
+    let (_pg, db) = setup().await;
+    let n = 5;
+
+    for (table, csv_dir_on_first_attempt) in [("balances", true), ("transfers", false)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let root = tempfile::tempdir().expect("failed to create temp dir");
+        let csv_dir = root.path().join("csv");
+        if csv_dir_on_first_attempt {
+            std::fs::create_dir(&csv_dir).expect("failed to create csv dir");
+        }
+        let csv_path = csv_dir.join("rows.csv");
+        let csv = Arc::new(AsyncCsvAppender::new(csv_path.to_str().expect("utf-8 temp path")));
+
+        let handler_db = Arc::clone(&db);
+        let handler_csv = Arc::clone(&csv);
+        let handler_calls = Arc::clone(&calls);
+        let handler_csv_dir = csv_dir.clone();
+        let registry = registry(Arc::new(move |results: Vec<EventResult>| {
+            let db = Arc::clone(&handler_db);
+            let csv = Arc::clone(&handler_csv);
+            let calls = Arc::clone(&handler_calls);
+            let csv_dir = handler_csv_dir.clone();
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    std::fs::create_dir_all(&csv_dir).expect("failed to create csv dir");
+                }
+                let postgres_bulk_data = rows(&results);
+                let csv_bulk_data: Vec<Vec<String>> = results
+                    .iter()
+                    .map(|r| vec![r.tx_information.block_number.to_string()])
+                    .collect();
+                let columns = ["value".to_string()];
+                db.transaction(async |tx| {
+                    tx.insert_bulk(table, &columns, &postgres_bulk_data).await?;
+                    if !csv_bulk_data.is_empty() {
+                        csv.append_bulk(csv_bulk_data).await.map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            .boxed()
+        }));
+
+        reset(&db).await;
+        let handler_calls = trigger(&registry, &calls, n).await;
+
+        assert_eq!(
+            handler_calls, 2,
+            "{table}: the injected failure should cause exactly one retry"
+        );
+        assert_eq!(
+            count(&db, table).await,
+            n as i64,
+            "{table}: the retry inserted the batch into Postgres a second time"
+        );
+        let csv_lines =
+            std::fs::read_to_string(&csv_path).expect("failed to read csv").lines().count();
+        assert_eq!(csv_lines, n as usize, "{table}: the retry appended the batch to the CSV again");
     }
 }
 
