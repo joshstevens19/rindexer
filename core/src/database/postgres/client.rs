@@ -1,6 +1,10 @@
 use std::{
     env,
     future::Future,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -70,29 +74,66 @@ pub enum PostgresError {
     Custom(String),
 }
 
-#[allow(unused)]
+/// The open transaction [`PostgresClient::transaction`] passes to its closure.
+/// Everything written through it commits together or not at all.
 pub struct PostgresTransaction<'a> {
-    pub transaction: PgTransaction<'a>,
+    transaction: PgTransaction<'a>,
+    /// Statements that have not finished successfully: they failed, or were
+    /// dropped before they finished. After a failed statement Postgres refuses
+    /// the rest of the transaction and answers COMMIT with a silent ROLLBACK,
+    /// so the closure's `Ok` must not count as success while this is above 0.
+    unfinished: AtomicUsize,
+    /// The first statement error, reported if the closure ignored it.
+    first_error: OnceLock<String>,
 }
 
 impl PostgresTransaction<'_> {
-    #[allow(unused)]
+    /// [`PostgresClient::insert_bulk`] inside this transaction: binary COPY
+    /// above 100 rows or 65535 parameters, one multi-row INSERT otherwise.
+    pub async fn insert_bulk(
+        &self,
+        table_name: &str,
+        columns: &[String],
+        postgres_bulk_data: &[Vec<EthereumSqlTypeWrapper>],
+    ) -> Result<(), String> {
+        if postgres_bulk_data.is_empty() {
+            return Ok(());
+        }
+        self.track(insert_bulk_in(&self.transaction, table_name, columns, postgres_bulk_data)).await
+    }
+
+    /// [`PostgresClient::execute`] inside this transaction.
     pub async fn execute(
-        &mut self,
+        &self,
         query: &str,
         params: &[&(dyn ToSql + Sync)],
-    ) -> Result<u64, PostgresError> {
-        self.transaction.execute(query, params).await.map_err(PostgresError::PgError)
+    ) -> Result<u64, String> {
+        self.track(timed_query(self.transaction.execute(query, params))).await
     }
 
-    #[allow(unused)]
-    pub async fn commit(self) -> Result<(), PostgresError> {
-        self.transaction.commit().await.map_err(PostgresError::PgError)
+    /// [`PostgresClient::query`] inside this transaction; it sees the
+    /// transaction's own uncommitted writes.
+    pub async fn query(
+        &self,
+        query: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, String> {
+        self.track(timed_query(self.transaction.query(query, params))).await
     }
 
-    #[allow(unused)]
-    pub async fn rollback(self) -> Result<(), PostgresError> {
-        self.transaction.rollback().await.map_err(PostgresError::PgError)
+    /// Counts `statement` as unfinished until it succeeds, so one that fails
+    /// or is dropped mid-flight keeps the transaction from committing.
+    async fn track<T>(
+        &self,
+        statement: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        self.unfinished.fetch_add(1, Ordering::Relaxed);
+        let result = statement.await;
+        match &result {
+            Ok(_) => _ = self.unfinished.fetch_sub(1, Ordering::Relaxed),
+            Err(e) => _ = self.first_error.set(e.clone()),
+        }
+        result
     }
 }
 
@@ -300,6 +341,45 @@ impl PostgresClient {
         transaction.commit().await.map_err(PostgresError::PgError)?;
 
         Ok(result)
+    }
+
+    /// Runs `f` in one transaction: commits when it returns `Ok`; rolls back
+    /// when it returns `Err` or a statement in it failed or did not finish.
+    ///
+    /// For handlers that write more than once per batch: rindexer retries a
+    /// failed handler with the whole batch, so writes made outside a
+    /// transaction before the failure would be written again. Make every
+    /// statement through `tx` (not `self`, which uses another connection), and
+    /// leave BEGIN/COMMIT/ROLLBACK to this method.
+    ///
+    /// ```ignore
+    /// context.database.transaction(async |tx| {
+    ///     tx.insert_bulk("my_schema.transfers", &transfer_columns, &transfer_rows).await?;
+    ///     tx.insert_bulk("my_schema.balances", &balance_columns, &balance_rows).await?;
+    ///     Ok(())
+    /// }).await?;
+    /// ```
+    pub async fn transaction<T>(
+        &self,
+        f: impl AsyncFnOnce(&PostgresTransaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut conn = self.raw_connection().await.map_err(|e| e.to_string())?;
+        let transaction = PostgresTransaction {
+            transaction: conn.transaction().await.map_err(|e| pg_error_to_string(&e))?,
+            unfinished: AtomicUsize::new(0),
+            first_error: OnceLock::new(),
+        };
+
+        // Every early return drops the transaction, which rolls it back.
+        let value = f(&transaction).await?;
+        if transaction.unfinished.load(Ordering::Relaxed) > 0 {
+            return Err(match transaction.first_error.get() {
+                Some(e) => format!("transaction rolled back: a statement in it failed: {e}"),
+                None => "transaction rolled back: a statement in it did not finish".to_string(),
+            });
+        }
+        transaction.transaction.commit().await.map_err(|e| pg_error_to_string(&e))?;
+        Ok(value)
     }
 
     pub async fn query<T>(
@@ -518,41 +598,7 @@ impl PostgresClient {
         postgres_bulk_data: &[Vec<EthereumSqlTypeWrapper>],
         cursor: &BulkCursorUpdate,
     ) -> Result<CursorAdvance, String> {
-        let total_params = postgres_bulk_data.len() * columns.len();
-
-        if postgres_bulk_data.len() > 100 || total_params > 65535 {
-            let column_types: Vec<PgType> = postgres_bulk_data
-                .first()
-                .map(|row| row.iter().map(|param| param.to_type()).collect())
-                .unwrap_or_default();
-            copy_in_via_transaction(
-                transaction,
-                table_name,
-                columns,
-                &column_types,
-                postgres_bulk_data,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        } else {
-            let query = build_multi_row_insert_sql(table_name, columns, postgres_bulk_data.len());
-            let params: Vec<&(dyn ToSql + Sync)> = postgres_bulk_data
-                .iter()
-                .flatten()
-                .map(|param| param as &(dyn ToSql + Sync))
-                .collect();
-            // Metrics parity with the non-atomic path (bulk_insert_via_query goes
-            // through self.execute, which records; the COPY path records nothing
-            // there either, so only this branch records).
-            let start = Instant::now();
-            let result = transaction.execute(&query, &params).await;
-            db_metrics::record_db_operation(
-                ops::QUERY,
-                result.is_ok(),
-                start.elapsed().as_secs_f64(),
-            );
-            result.map_err(|e| pg_error_to_string(&e))?;
-        }
+        insert_bulk_in(transaction, table_name, columns, postgres_bulk_data).await?;
 
         // Same statement + binding shape as update_progress_and_last_synced_task,
         // monotonic guard included, but inside the caller's transaction.
@@ -854,4 +900,42 @@ pub(crate) async fn copy_in_via_transaction(
         transaction.copy_in(&stmt).await.map_err(PostgresError::PgError)?;
 
     write_binary_copy_rows(sink, column_types, data).await
+}
+
+/// Writes rows inside an already-open transaction: binary COPY above 100 rows
+/// or 65535 parameters (Postgres' per-query limit), one multi-row INSERT
+/// otherwise. Callers pass at least one row.
+async fn insert_bulk_in(
+    transaction: &PgTransaction<'_>,
+    table_name: &str,
+    columns: &[String],
+    postgres_bulk_data: &[Vec<EthereumSqlTypeWrapper>],
+) -> Result<(), String> {
+    let total_params = postgres_bulk_data.len() * columns.len();
+
+    if postgres_bulk_data.len() > 100 || total_params > 65535 {
+        let column_types: Vec<PgType> = postgres_bulk_data
+            .first()
+            .map(|row| row.iter().map(|param| param.to_type()).collect())
+            .unwrap_or_default();
+        copy_in_via_transaction(transaction, table_name, columns, &column_types, postgres_bulk_data)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        let query = build_multi_row_insert_sql(table_name, columns, postgres_bulk_data.len());
+        let params: Vec<&(dyn ToSql + Sync)> =
+            postgres_bulk_data.iter().flatten().map(|param| param as &(dyn ToSql + Sync)).collect();
+        // Metrics parity with the non-atomic path (bulk_insert_via_query goes
+        // through self.execute, which records; the COPY path records nothing
+        // there either, so only this branch records).
+        timed_query(transaction.execute(&query, &params)).await.map(|_| ())
+    }
+}
+
+/// Awaits one statement, records it as a `QUERY` metric, and renders its error.
+async fn timed_query<T>(statement: impl Future<Output = Result<T, PgError>>) -> Result<T, String> {
+    let start = Instant::now();
+    let result = statement.await;
+    db_metrics::record_db_operation(ops::QUERY, result.is_ok(), start.elapsed().as_secs_f64());
+    result.map_err(|e| pg_error_to_string(&e))
 }

@@ -16,6 +16,7 @@
 
 ### Features
 -------------------------------------------------
+- feat: **Atomic multi-write Rust handlers** — new `context.database.transaction(async |tx| { ... })` runs a handler's Postgres writes and reads (`tx.insert_bulk`, `tx.execute`, `tx.query`) in one transaction: it commits when the closure returns `Ok` and rolls back when it returns `Err` or a statement in it failed, even if the closure ignored that error. rindexer retries a failed handler with the whole batch, so writes made before the failure are written again (event tables have no unique constraint); inside a transaction a rolled-back attempt leaves nothing for the retry to duplicate. Opt-in: existing and generated handlers are unchanged. It does not cover CSV writes, failures after the commit (including a failed `COMMIT`), a crash before rindexer saves its progress, or ClickHouse ([docs](https://rindexer.xyz/docs/start-building/rust-project-deep-dive/indexers#transactions), [#220](https://github.com/joshstevens19/rindexer/issues/220))
 
 ## Releases
 -------------------------------------------------
