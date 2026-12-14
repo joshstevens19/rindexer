@@ -54,17 +54,6 @@ async fn transfer_handler(manifest_path: &PathBuf, registry: &mut EventCallbackR
                 postgres_bulk_data.push(data);
             }
 
-            if !csv_bulk_data.is_empty() {
-                let csv_result = context.csv.append_bulk(csv_bulk_data).await;
-                if let Err(e) = csv_result {
-                    rindexer_error!(
-                        "UniswapV3PoolTokenEventType::Transfer inserting csv data: {:?}",
-                        e
-                    );
-                    return Err(e.to_string());
-                }
-            }
-
             if postgres_bulk_data.is_empty() {
                 return Ok(());
             }
@@ -85,11 +74,27 @@ async fn transfer_handler(manifest_path: &PathBuf, registry: &mut EventCallbackR
 
             let result = context
                 .database
-                .insert_bulk(
-                    "rindexer_factory_contract_uniswap_v3_pool_token.transfer",
-                    &rows,
-                    &postgres_bulk_data,
-                )
+                .transaction(async |tx| {
+                    tx.insert_bulk(
+                        "rindexer_factory_contract_uniswap_v3_pool_token.transfer",
+                        &rows,
+                        &postgres_bulk_data,
+                    )
+                    .await?;
+
+                    if !csv_bulk_data.is_empty() {
+                        let csv_result = context.csv.append_bulk(csv_bulk_data).await;
+                        if let Err(e) = csv_result {
+                            rindexer_error!(
+                                "UniswapV3PoolTokenEventType::Transfer inserting csv data: {:?}",
+                                e
+                            );
+                            return Err(e.to_string());
+                        }
+                    }
+
+                    Ok(())
+                })
                 .await;
 
             if let Err(e) = result {
@@ -97,7 +102,7 @@ async fn transfer_handler(manifest_path: &PathBuf, registry: &mut EventCallbackR
                     "UniswapV3PoolTokenEventType::Transfer inserting bulk data: {:?}",
                     e
                 );
-                return Err(e.to_string());
+                return Err(e);
             }
 
             rindexer_info!("UniswapV3PoolToken::Transfer - INDEXED - {} events", results.len(),);

@@ -62,17 +62,6 @@ async fn swap_handler(manifest_path: &PathBuf, registry: &mut EventCallbackRegis
                 postgres_bulk_data.push(data);
             }
 
-            if !csv_bulk_data.is_empty() {
-                let csv_result = context.csv.append_bulk(csv_bulk_data).await;
-                if let Err(e) = csv_result {
-                    rindexer_error!(
-                        "UniswapV3PoolFilterEventType::Swap inserting csv data: {:?}",
-                        e
-                    );
-                    return Err(e.to_string());
-                }
-            }
-
             if postgres_bulk_data.is_empty() {
                 return Ok(());
             }
@@ -97,16 +86,32 @@ async fn swap_handler(manifest_path: &PathBuf, registry: &mut EventCallbackRegis
 
             let result = context
                 .database
-                .insert_bulk(
-                    "rindexer_playground_uniswap_v3_pool_filter.swap",
-                    &rows,
-                    &postgres_bulk_data,
-                )
+                .transaction(async |tx| {
+                    tx.insert_bulk(
+                        "rindexer_playground_uniswap_v3_pool_filter.swap",
+                        &rows,
+                        &postgres_bulk_data,
+                    )
+                    .await?;
+
+                    if !csv_bulk_data.is_empty() {
+                        let csv_result = context.csv.append_bulk(csv_bulk_data).await;
+                        if let Err(e) = csv_result {
+                            rindexer_error!(
+                                "UniswapV3PoolFilterEventType::Swap inserting csv data: {:?}",
+                                e
+                            );
+                            return Err(e.to_string());
+                        }
+                    }
+
+                    Ok(())
+                })
                 .await;
 
             if let Err(e) = result {
                 rindexer_error!("UniswapV3PoolFilterEventType::Swap inserting bulk data: {:?}", e);
-                return Err(e.to_string());
+                return Err(e);
             }
 
             rindexer_info!("UniswapV3PoolFilter::Swap - INDEXED - {} events", results.len(),);
