@@ -1122,6 +1122,46 @@ impl<T: ChainProvider + ?Sized> ChainProvider for Arc<T> {
 pub mod mock {
     use super::*;
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Blocks `get_logs` for ranges that start after a configured block until
+    /// [`LogsHoldGate::release`]. Pipeline tests use this so a later batch cannot
+    /// be coalesced into the batch that is still resolving a timestamp.
+    #[derive(Debug)]
+    pub struct LogsHoldGate {
+        released: AtomicBool,
+        notify: tokio::sync::Notify,
+    }
+
+    impl Default for LogsHoldGate {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl LogsHoldGate {
+        pub fn new() -> Self {
+            Self { released: AtomicBool::new(false), notify: tokio::sync::Notify::new() }
+        }
+
+        pub fn release(&self) {
+            self.released.store(true, Ordering::Release);
+            self.notify.notify_waiters();
+        }
+
+        async fn wait(&self) {
+            loop {
+                if self.released.load(Ordering::Acquire) {
+                    return;
+                }
+                let notified = self.notify.notified();
+                if self.released.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
 
     #[derive(Debug)]
     pub struct MockChainProvider {
@@ -1137,6 +1177,10 @@ pub mod mock {
         endpoint_switches: std::sync::atomic::AtomicU64,
         shared_tip_logs: Option<Arc<SharedTipLogs>>,
         head_limit: std::sync::atomic::AtomicU64,
+        /// When set, `get_logs` whose `from_block` is strictly greater than this waits
+        /// on `logs_gate`.
+        logs_hold_after: Option<u64>,
+        logs_gate: Option<Arc<LogsHoldGate>>,
     }
 
     impl MockChainProvider {
@@ -1154,6 +1198,8 @@ pub mod mock {
                 endpoint_switches: std::sync::atomic::AtomicU64::new(0),
                 shared_tip_logs: None,
                 head_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
+                logs_hold_after: None,
+                logs_gate: None,
             }
         }
 
@@ -1202,6 +1248,13 @@ pub mod mock {
 
         pub fn with_max_block_range(mut self, range: u64) -> Self {
             self.max_block_range = Some(U64::from(range));
+            self
+        }
+
+        /// Hold `get_logs` for filters that start after `after` until `gate` is released.
+        pub fn with_logs_hold_after(mut self, after: u64, gate: Arc<LogsHoldGate>) -> Self {
+            self.logs_hold_after = Some(after);
+            self.logs_gate = Some(gate);
             self
         }
 
@@ -1257,6 +1310,11 @@ pub mod mock {
         ) -> Result<Vec<Log>, ProviderError> {
             let from = event_filter.from_block().to::<u64>();
             let to = event_filter.to_block().to::<u64>();
+            if let (Some(after), Some(gate)) = (self.logs_hold_after, self.logs_gate.as_ref()) {
+                if from > after {
+                    gate.wait().await;
+                }
+            }
             let topic_id = event_filter.event_signature();
             let addresses = event_filter.contract_addresses().await;
             Ok(self
