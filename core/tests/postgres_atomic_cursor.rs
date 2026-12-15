@@ -221,3 +221,91 @@ async fn reorg_inserts_corrected_hashes_in_one_statement() {
         assert_eq!(row.get::<_, &str>(2), parent);
     }
 }
+
+#[tokio::test]
+async fn cursor_update_binds_before_the_first_sync() {
+    use bb8_postgres::PostgresConnectionManager;
+    use openssl::ssl::{SslConnector, SslMethod};
+    use postgres_openssl::MakeTlsConnector;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    let (pg, _) = setup().await;
+    let port = pg.get_host_port_ipv4(5432).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let proxy = tokio::spawn(async move {
+        let (mut frontend, _) = listener.accept().await.unwrap();
+        let mut backend = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        backend.set_nodelay(true).unwrap();
+        let (mut requests, mut replies) = frontend.split();
+        let (mut responses, mut forward) = backend.split();
+        // Only the startup packet lacks a tag. Inspect frontend frames, not TCP reads.
+        let inspect = async {
+            let mut tag = None;
+            let mut update = false;
+            let mut bound = false;
+            loop {
+                let len = requests.read_u32().await.unwrap();
+                let mut body = vec![0; len as usize - 4];
+                requests.read_exact(&mut body).await.unwrap();
+                if let Some(tag) = tag {
+                    match tag {
+                        b'P' => {
+                            let sql = body.split(|b| *b == 0).nth(1).unwrap();
+                            update = sql.starts_with(b"UPDATE rindexer_internal.");
+                            bound = false;
+                        }
+                        b'B' => bound = true,
+                        b'S' if update => {
+                            tx.send(bound).unwrap();
+                            update = false;
+                        }
+                        _ => {}
+                    }
+                    forward.write_u8(tag).await.unwrap();
+                }
+                forward.write_u32(len).await.unwrap();
+                forward.write_all(&body).await.unwrap();
+                tag = Some(requests.read_u8().await.unwrap());
+            }
+        };
+        tokio::select! {
+            _ = inspect => (),
+            _ = tokio::io::copy(&mut responses, &mut replies) => (),
+        }
+    });
+
+    let config =
+        format!("postgresql://postgres:postgres@127.0.0.1:{proxy_port}/postgres?sslmode=disable")
+            .parse()
+            .unwrap();
+    let tls = MakeTlsConnector::new(SslConnector::builder(SslMethod::tls()).unwrap().build());
+    let pool = bb8::Pool::builder()
+        .max_size(1)
+        .build(PostgresConnectionManager::new(config, tls))
+        .await
+        .unwrap();
+    let client = PostgresClient::from_connection(pool).await.unwrap();
+    let columns = ["value".to_string()];
+    for block in [100, 50] {
+        client
+            .insert_bulk_with_cursor(EVENT_TABLE, &columns, &rows(1), &cursor(block))
+            .await
+            .unwrap();
+        assert!(updates.try_recv().unwrap(), "cursor Parse sent a standalone Sync");
+    }
+    let missing = BulkCursorUpdate { network: "base".into(), ..cursor(200) };
+    let err = client
+        .insert_bulk_with_cursor(EVENT_TABLE, &columns, &rows(1), &missing)
+        .await
+        .unwrap_err();
+    assert!(err.contains("seeded row missing"));
+    assert!(updates.try_recv().unwrap());
+    assert_eq!(cursor_block(&client).await, 100);
+    assert_eq!(event_count(&client).await, 2);
+    proxy.abort();
+}
