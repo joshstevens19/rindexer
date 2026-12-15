@@ -3152,23 +3152,27 @@ mod tests {
         )
     }
 
+    fn empty_first_snapshot_provider(logs: Vec<Log>, shared: bool) -> Arc<RecordingLiveProvider> {
+        let mut mock = MockChainProvider::new(1).with_logs(logs);
+        if shared {
+            mock = mock.with_shared_tip_logs(SharedTipLogs::new(
+                "snapshot",
+                ScriptedTipSource::new(),
+                settings(),
+            ));
+        }
+        let mut provider = RecordingLiveProvider::recording(mock);
+        provider.empty_first_logs_request = true;
+        provider.cancel_after_requests = usize::MAX;
+        Arc::new(provider)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn historic_snapshot_confirms_an_empty_answer_before_advancing() {
         for (end, shared, count) in [(TIP, true, 2), (TIP - 1, true, 1), (TIP, false, 1)] {
             let logs =
                 vec![make_log_at_block_with_index(end, 0), make_log_at_block_with_index(end, 1)];
-            let mut mock = MockChainProvider::new(1).with_logs(logs.clone());
-            if shared {
-                mock = mock.with_shared_tip_logs(SharedTipLogs::new(
-                    "snapshot",
-                    ScriptedTipSource::new(),
-                    settings(),
-                ));
-            }
-            let mut provider = RecordingLiveProvider::recording(mock);
-            provider.empty_first_logs_request = true;
-            provider.cancel_after_requests = usize::MAX;
-            let provider = Arc::new(provider);
+            let provider = empty_first_snapshot_provider(logs.clone(), shared);
             let (tx, mut rx) = mpsc::channel(2);
             let filter = RindexerEventFilter::empty_for_test()
                 .set_from_block(U64::from(end))
@@ -5267,6 +5271,36 @@ mod tests {
             assert!(kind.is_none(), "success path reports no error kind");
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn fetch_logs_once_confirms_only_the_final_worker_chunk() {
+            for (from, end, requests) in [(TIP - 3, TIP - 2, 1), (TIP - 1, TIP, 2)] {
+                let logs = vec![make_log_at_block_with_index(end, 0)];
+                let provider = empty_first_snapshot_provider(logs.clone(), true);
+                let filter = RindexerEventFilter::empty_for_test()
+                    .set_from_block(U64::from(from))
+                    .set_to_block(U64::from(end));
+
+                let (result, next, kind) = fetch_logs_once(
+                    false,
+                    &BlockClock::new(None, None, provider.clone()),
+                    provider.as_ref(),
+                    filter,
+                    None,
+                    U64::from(end),
+                    U64::from(TIP),
+                    "snapshot",
+                )
+                .await;
+
+                assert_eq!(provider.ranges(), vec![(from, end); requests]);
+                let batch = result.expect("the worker publishes its chunk");
+                assert_eq!(batch.logs, if end == TIP { logs } else { Vec::new() });
+                assert_eq!(batch.to_block, U64::from(end));
+                assert!(next.is_none(), "the worker must stop at its own boundary");
+                assert!(kind.is_none());
+            }
+        }
+
         #[tokio::test]
         async fn fetch_logs_once_past_snapshot_returns_no_next() {
             let mock = MockChainProvider::new(1);
@@ -5436,6 +5470,7 @@ mod tests {
                 config,
                 WorkerState {
                     sequence_id: 0,
+                    snapshot_to_block: U64::from(500),
                     filter: make_address_filter(),
                     max_block_range_limitation: None,
                     original_max_limit: None,
@@ -5678,6 +5713,7 @@ mod tests {
                     config,
                     WorkerState {
                         sequence_id: 0,
+                        snapshot_to_block: U64::from(500),
                         filter: make_address_filter(),
                         max_block_range_limitation: None,
                         original_max_limit: None,
@@ -5917,6 +5953,7 @@ mod tests {
                 config,
                 WorkerState {
                     sequence_id: 0,
+                    snapshot_to_block: U64::from(500),
                     filter: make_address_filter(),
                     max_block_range_limitation: None,
                     original_max_limit: None,
