@@ -606,10 +606,15 @@ impl PostgresClient {
             "UPDATE rindexer_internal.{} SET last_synced_block = $1 WHERE network = $2 AND $1 > last_synced_block",
             cursor.internal_table_name
         );
+        // Specify the cursor column types so the driver can parse and execute
+        // the UPDATE in one round trip without caching a statement on the connection.
         let cursor_rows = transaction
-            .execute(
+            .execute_typed(
                 &cursor_query,
-                &[&EthereumSqlTypeWrapper::U64(cursor.to_block), &cursor.network],
+                &[
+                    (&EthereumSqlTypeWrapper::U64(cursor.to_block), PgType::NUMERIC),
+                    (&cursor.network, PgType::TEXT),
+                ],
             )
             .await
             .map_err(|e| pg_error_to_string(&e))?;
@@ -841,6 +846,28 @@ impl PostgresClient {
         }
 
         Ok((total_deleted, all_affected_tx_hashes))
+    }
+}
+
+// Downstream projects can still resolve tokio-postgres before 0.7.17.
+// Its inherent Transaction::execute_typed takes precedence when available;
+// otherwise keep the original two-parameter cursor update.
+#[allow(dead_code)]
+trait CursorExecuteFallback {
+    async fn execute_typed(
+        &self,
+        query: &str,
+        params: &[(&(dyn ToSql + Sync), PgType); 2],
+    ) -> Result<u64, PgError>;
+}
+
+impl CursorExecuteFallback for PgTransaction<'_> {
+    async fn execute_typed(
+        &self,
+        query: &str,
+        params: &[(&(dyn ToSql + Sync), PgType); 2],
+    ) -> Result<u64, PgError> {
+        self.execute(query, &[params[0].0, params[1].0]).await
     }
 }
 
