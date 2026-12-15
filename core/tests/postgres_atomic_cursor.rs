@@ -176,3 +176,48 @@ async fn missing_cursor_row_rolls_back_while_cursor_ahead_commits() {
     assert_eq!(event_count(&client).await, 5);
     assert_eq!(cursor_block(&client).await, 1000, "cursor must not rewind");
 }
+
+#[tokio::test]
+async fn reorg_inserts_corrected_hashes_in_one_statement() {
+    let (_container, client) = setup().await;
+    client
+        .batch_execute(
+            "CREATE TABLE rindexer_internal.reorg_block_hashes (
+             network TEXT NOT NULL, block_number BIGINT NOT NULL,
+             block_hash CHAR(66) NOT NULL, parent_hash CHAR(66) NOT NULL,
+             PRIMARY KEY (network, block_number)
+         );
+         CREATE TABLE hash_inserts ();
+         CREATE FUNCTION count_hash_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO hash_inserts DEFAULT VALUES; RETURN NULL; END; $$;
+         CREATE TRIGGER count_inserts AFTER INSERT ON rindexer_internal.reorg_block_hashes
+             FOR EACH STATEMENT EXECUTE FUNCTION count_hash_insert();",
+        )
+        .await
+        .unwrap();
+
+    let hashes: Vec<_> = (0..=400).map(|i| format!("0x{i:064x}")).collect();
+    let blocks: Vec<_> = hashes
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| (i as u64 + 1, pair[1].as_str(), pair[0].as_str()))
+        .collect();
+    client
+        .reorg_rollback_transaction(&[], NETWORK, 1, blocks.len() as u64, &blocks, &[])
+        .await
+        .unwrap();
+    let inserts: i64 =
+        client.query_one("SELECT count(*) FROM hash_inserts", &[]).await.unwrap().get(0);
+    assert_eq!(inserts, 1);
+    let stored = client.query(
+        "SELECT block_number, block_hash, parent_hash FROM rindexer_internal.reorg_block_hashes \
+         WHERE network = $1 ORDER BY block_number",
+        &[&NETWORK],
+    ).await.unwrap();
+    assert_eq!(stored.len(), blocks.len());
+    for (row, (number, hash, parent)) in stored.iter().zip(blocks) {
+        assert_eq!(row.get::<_, i64>(0), number as i64);
+        assert_eq!(row.get::<_, &str>(1), hash);
+        assert_eq!(row.get::<_, &str>(2), parent);
+    }
+}
