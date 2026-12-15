@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{GENERATED_ALLOW_ATTRS, GENERATED_FILE_HEADER};
+use super::{
+    generate_bulk_write_code, GENERATED_ALLOW_ATTRS, GENERATED_FILE_HEADER, TRANSACTION_HINT,
+};
 use crate::abi::AbiProperty;
 use crate::helpers::{is_irregular_width_solidity_integer_type, is_solidity_static_bytes_type};
 use crate::{
@@ -804,6 +806,10 @@ use super::super::super::typings::{indexer_name_formatted}::events::{handler_reg
         }
 
         let mut postgres_write = String::new();
+        // Postgres is written and CSV rows are built (`csv_write` above): both go
+        // in one transaction.
+        let postgres_and_csv =
+            !storage.postgres_disable_create_tables() && !storage.csv_disable_create_headers();
 
         // this checks storage enabled as well
         if !storage.postgres_disable_create_tables() || !storage.clickhouse_disable_create_tables()
@@ -923,27 +929,17 @@ use super::super::super::typings::{indexer_name_formatted}::events::{handler_reg
                     } else {
                         ""
                     };
-                    format!(
-                        r#"{atomic_optin_hint}let result = context
-                            .database
-                            .insert_bulk(
-                                "{table_name}",
-                                &rows,
-                                &postgres_bulk_data,
-                            )
-                            .await;
-
-                        if let Err(e) = result {{
-                            rindexer_error!("{event_type_name}::{handler_name} inserting bulk data: {{:?}}", e);
-                            return Err(e.to_string());
-                        }}"#,
-                        table_name = generate_event_table_full_name(
-                            indexer_name,
-                            &contract.name,
-                            &event.name
-                        ),
-                        event_type_name = event_type_name,
-                        handler_name = event.name,
+                    let transaction_hint = if !storage.postgres_disable_create_tables() {
+                        TRANSACTION_HINT
+                    } else {
+                        ""
+                    };
+                    generate_bulk_write_code(
+                        &format!("{event_type_name}::{}", event.name),
+                        &generate_event_table_full_name(indexer_name, &contract.name, &event.name),
+                        "&rows",
+                        postgres_and_csv,
+                        &format!("{transaction_hint}{atomic_optin_hint}"),
                     )
                 },
                 columns_names = generate_column_names_only_with_base_properties(&event.inputs)
@@ -958,7 +954,7 @@ use super::super::super::typings::{indexer_name_formatted}::events::{handler_reg
                 } else {
                     ""
                 },
-                csv_bulk_insert = if storage.csv_enabled() {
+                csv_bulk_insert = if storage.csv_enabled() && !postgres_and_csv {
                     format!(
                         r#"if !csv_bulk_data.is_empty() {{
                         let csv_result = context.csv.append_bulk(csv_bulk_data).await;
@@ -1036,6 +1032,10 @@ mod tests {
     use super::{generate_event_handlers, generate_event_input_path};
     use crate::{
         abi::{AbiNamePropertiesPath, AbiProperty},
+        generator::{
+            tests::{assert_postgres_then_csv_in_one_transaction, code_only},
+            TRANSACTION_HINT,
+        },
         manifest::{contract::Contract, storage::Storage},
     };
 
@@ -1068,7 +1068,11 @@ mod tests {
     /// these files and add logic inside them, so exactly-once storage is an
     /// explicit per-handler opt-in, not a codegen default.
     fn assert_legacy(code: &str) {
-        assert!(code.contains(".insert_bulk("), "expected legacy insert:\n{code}");
+        // the plain insert, or the CSV + Postgres one inside `transaction`
+        let calls = code_only(code);
+        let insert =
+            calls.contains("context.database.insert_bulk(") || calls.contains("tx.insert_bulk(");
+        assert!(insert, "expected legacy insert:\n{code}");
         // the opt-in hint COMMENT may name the API — only a real call is a failure
         let atomic_call = code
             .lines()
@@ -1080,6 +1084,7 @@ mod tests {
     fn handlers_without_postgres_do_not_import_pg_types() {
         let code = generated_handlers(PLAIN_CONTRACT, "csv:\n  enabled: true");
         assert!(!code.contains("PgType"));
+        assert!(!code_only(&code).contains(".transaction("), "csv-only has no database:\n{code}");
     }
 
     #[test]
@@ -1087,16 +1092,46 @@ mod tests {
         let code = generated_handlers(PLAIN_CONTRACT, "postgres:\n  enabled: true");
         assert_legacy(&code);
         assert!(code.contains(OPTIN_HINT), "expected the opt-in hint comment:\n{code}");
+        // one insert is already atomic: no transaction, only a hint for added writes
+        assert!(!code_only(&code).contains(".transaction("), "one insert needs none:\n{code}");
+        assert!(code.contains(TRANSACTION_HINT), "expected the transaction hint:\n{code}");
     }
 
     #[test]
-    fn csv_alongside_postgres_emits_legacy_insert_without_hint() {
+    fn csv_without_rows_keeps_the_plain_insert() {
+        // `disable_create_headers` builds no CSV rows, so there is nothing to
+        // write alongside the insert.
+        let storage = "postgres:\n  enabled: true\ncsv:\n  enabled: true\n  path: ./generated_csv\n  disable_create_headers: true";
+        let code = generated_handlers(PLAIN_CONTRACT, storage);
+        assert_legacy(&code);
+        assert!(!code_only(&code).contains(".transaction("), "no csv rows, no tx:\n{code}");
+        assert!(code.contains(TRANSACTION_HINT), "expected the transaction hint:\n{code}");
+    }
+
+    #[test]
+    fn csv_alongside_postgres_writes_both_in_one_transaction() {
         // csv alongside postgres: the cursor must not commit before the csv
-        // append, so the opt-in does not apply — no hint.
+        // append, so the cursor opt-in does not apply — no hint. The Postgres
+        // insert and then the CSV append run in one transaction, so a failed
+        // attempt leaves nothing for the retry to repeat.
         let storage = "postgres:\n  enabled: true\ncsv:\n  enabled: true\n  path: ./generated_csv";
         let code = generated_handlers(PLAIN_CONTRACT, storage);
         assert_legacy(&code);
         assert!(!code.contains(OPTIN_HINT), "csv configs must not get the hint:\n{code}");
+        assert!(!code.contains(TRANSACTION_HINT), "the transaction is already emitted:\n{code}");
+        assert_postgres_then_csv_in_one_transaction(&code);
+    }
+
+    #[test]
+    fn clickhouse_with_csv_gets_no_transaction() {
+        // `context.database` is a ClickhouseClient here, which has no transaction.
+        let storage =
+            "clickhouse:\n  enabled: true\ncsv:\n  enabled: true\n  path: ./generated_csv";
+        let code = generated_handlers(PLAIN_CONTRACT, storage);
+        let insert = code_only(&code).contains("context.database.insert_bulk(");
+        assert!(insert, "expected the insert:\n{code}");
+        assert!(!code_only(&code).contains(".transaction("), "clickhouse has none:\n{code}");
+        assert!(!code.contains(TRANSACTION_HINT), "clickhouse must not get the hint:\n{code}");
     }
 
     #[test]

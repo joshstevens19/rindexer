@@ -33,7 +33,7 @@ pub use database::clickhouse::{
 pub use database::generate::drop_tables_for_indexer_sql;
 #[cfg(feature = "postgres")]
 pub use database::postgres::{
-    client::{BulkCursorUpdate, PostgresClient, ToSql},
+    client::{BulkCursorUpdate, PostgresClient, PostgresTransaction, ToSql},
     schema_sync::{apply_schema_change, detect_schema_changes, SchemaChange},
     setup::setup_postgres,
 };
