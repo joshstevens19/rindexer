@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use alloy::network::AnyRpcBlock;
 use alloy::{
-    dyn_abi::{DynSolValue, EventExt},
+    dyn_abi::{DecodedEvent, DynSolValue, EventExt, Specifier},
     json_abi::Event,
     primitives::{keccak256, Address, Bloom, B256, I256, U256, U64},
     rpc::types::{FilterSet, FilteredParams, Log, ValueOrArray},
@@ -17,34 +17,43 @@ pub fn parse_log(event: &Event, log: &Log) -> Option<ParsedLog> {
     let topics_length = log.topics().len() - 1;
     let indexed_inputs_abi_length = event.inputs.iter().filter(|param| param.indexed).count();
 
-    // check if topics and data match the event
-    if topics_length == indexed_inputs_abi_length {
-        if let Ok(decoded) = event.decode_log(&log.inner) {
-            let mut indexed_iter = decoded.indexed.into_iter();
-            let mut body_iter = decoded.body.into_iter();
-
-            let params = event
-                .inputs
-                .iter()
-                .map(|input| {
-                    let value = if input.indexed {
-                        indexed_iter.next().expect("Not enough indexed values")
-                    } else {
-                        body_iter.next().expect("Not enough body values")
-                    };
-                    LogParam {
-                        name: input.name.clone(),
-                        value,
-                        components: input.components.clone(),
-                    }
-                })
-                .collect();
-
-            return Some(ParsedLog { params });
-        }
+    if topics_length != indexed_inputs_abi_length {
+        return None;
     }
+    Some(parsed_log(event, event.decode_log(&log.inner).ok()?))
+}
 
-    None
+pub(crate) fn log_parser(event: &Event) -> impl FnMut(&Log) -> Option<ParsedLog> + '_ {
+    let indexed = event.inputs.iter().filter(|input| input.indexed).count();
+    let mut resolved = None;
+    move |log| {
+        // As in parse_log, skip mismatched logs before resolving the ABI.
+        if log.topics().len() - 1 != indexed {
+            return None;
+        }
+        let decoder = resolved.get_or_insert_with(|| event.resolve().ok()).as_ref()?;
+        Some(parsed_log(event, decoder.decode_log_data(&log.inner.data).ok()?))
+    }
+}
+
+fn parsed_log(event: &Event, decoded: DecodedEvent) -> ParsedLog {
+    let mut indexed_iter = decoded.indexed.into_iter();
+    let mut body_iter = decoded.body.into_iter();
+
+    let params = event
+        .inputs
+        .iter()
+        .map(|input| {
+            let value = if input.indexed {
+                indexed_iter.next().expect("Not enough indexed values")
+            } else {
+                body_iter.next().expect("Not enough body values")
+            };
+            LogParam { name: input.name.clone(), value, components: input.components.clone() }
+        })
+        .collect();
+
+    ParsedLog { params }
 }
 
 fn map_token_to_raw_values(token: &DynSolValue) -> Vec<String> {
@@ -145,6 +154,46 @@ pub fn halved_block_number(to_block: U64, from_block: U64) -> U64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_parser_matches_parse_log() {
+        use alloy::primitives::LogData;
+
+        let mut event: Event = serde_json::from_value(serde_json::json!({
+            "type":"event", "name":"Trade", "anonymous":false,
+            "inputs":[
+                {"type":"tuple", "name":"order", "internalType":"struct Order", "indexed":false,
+                 "components":[{"type":"tuple", "name":"item", "internalType":"struct Item",
+                    "components":[{"type":"uint256", "name":"amount"}]}]},
+                {"type":"address", "name":"buyer", "indexed":true}
+            ]
+        }))
+        .unwrap();
+        let topics = vec![event.selector(), B256::with_last_byte(1)];
+        let mut log = Log::default();
+        log.inner.data = LogData::new(topics, B256::with_last_byte(2).to_vec().into()).unwrap();
+        let mut wrong_count = log.clone();
+        wrong_count.inner.data =
+            LogData::new(vec![event.selector()], log.inner.data.data.clone()).unwrap();
+        let mut wrong_signature = log.clone();
+        wrong_signature.inner.data.topics_mut()[0] = B256::ZERO;
+        let mut truncated = log.clone();
+        truncated.inner.data.data = Default::default();
+
+        let mut parse = log_parser(&event);
+        for input in [&wrong_count, &log, &wrong_signature, &truncated, &log] {
+            let expected = parse_log(&event, input);
+            assert_eq!(expected.is_some(), input == &log);
+            assert_eq!(parse(input), expected);
+        }
+        drop(parse);
+
+        event.inputs[1].ty = "invalid".into();
+        assert!(event.resolve().is_err());
+        let mut parse = log_parser(&event);
+        assert_eq!(parse(&log), parse_log(&event, &log));
+        assert!(parse(&log).is_none());
+    }
 
     #[test]
     fn parse_topic_encodes_negative_integers_as_twos_complement() {
