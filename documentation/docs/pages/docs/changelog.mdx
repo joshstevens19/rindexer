@@ -5,6 +5,26 @@
 
 ### Bug fixes
 -------------------------------------------------
+
+### Features
+-------------------------------------------------
+
+## Releases
+-------------------------------------------------
+
+all release branches are deployed through `release/VERSION_NUMBER` branches
+
+# 1.2.2 - 16th December 2026
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/1.2.2
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.2/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.2/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.2/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v1.2.2/rindexer_win32-amd64.zip
+
+### Bug fixes
+-------------------------------------------------
 - fix: batch corrected block hashes during PostgreSQL reorg rollback to reduce database round trips
 - fix: generated Rust handlers with CSV and Postgres both enabled no longer append the batch to the CSV file again each time a failed batch is retried: they now run the Postgres insert and then the CSV append inside one `context.database.transaction`, so a failed insert no longer reaches the CSV file, and a failed CSV append rolls the insert back so the retry does not insert those rows twice (rows the append wrote before it failed stay in the file and are appended again). Only handler files generated from now on get this, and the generated code needs a `rindexer` dependency that has `transaction`: run `cargo update -p rindexer` in your project. `rindexer codegen indexer` overwrites your handler files, so in a handler you have edited, make the same change by hand ([docs](https://rindexer.xyz/docs/start-building/rust-project-deep-dive/indexers#transactions)). In these handlers a failed CSV append now logs `<Contract>EventType::<Event> inserting csv data: …` followed by `<Contract>EventType::<Event> inserting bulk data: …` (the insert was rolled back), a failed `COMMIT` is also logged as `inserting bulk data`, and for batches of up to 100 rows the Postgres error text after `inserting bulk data:` no longer starts with `PgError` ([#220](https://github.com/joshstevens19/rindexer/issues/220))
 - fix: when shared tip logs are enabled, confirm an empty final historical range once before advancing the checkpoint so a transient empty RPC result at startup does not skip events
@@ -21,11 +41,6 @@
 -------------------------------------------------
 - feat: resolve the event ABI once per batch in no-code indexing and factory address discovery
 - feat: **Atomic multi-write Rust handlers** — new `context.database.transaction(async |tx| { ... })` runs a handler's Postgres writes and reads (`tx.insert_bulk`, `tx.execute`, `tx.query`) in one transaction: it commits when the closure returns `Ok` and rolls back when it returns `Err` or a statement in it failed, even if the closure ignored that error. rindexer retries a failed handler with the whole batch, so writes made before the failure are written again (event tables have no unique constraint); inside a transaction a rolled-back attempt leaves nothing for the retry to duplicate. Newly generated Postgres handlers that write no CSV get a comment above their insert pointing at it. CSV appends are not rolled back (if `COMMIT` fails after the append, the retry appends the rows again), and it does not cover other failures after the commit, a crash before rindexer saves its progress, or ClickHouse ([docs](https://rindexer.xyz/docs/start-building/rust-project-deep-dive/indexers#transactions), [#220](https://github.com/joshstevens19/rindexer/issues/220))
-
-## Releases
--------------------------------------------------
-
-all release branches are deployed through `release/VERSION_NUMBER` branches
 
 # 1.2.1 - 8th December 2026
 
