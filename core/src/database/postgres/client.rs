@@ -763,16 +763,58 @@ impl PostgresClient {
             .await?;
 
         // 3. Insert corrected reorg_block_hashes entries
-        let insert_query = "INSERT INTO rindexer_internal.reorg_block_hashes \
-             (network, block_number, block_hash, parent_hash) \
-             VALUES ($1, $2, $3, $4)";
-        for &(block_number, block_hash, parent_hash) in corrected_blocks {
-            let block_number_i64 = i64::try_from(block_number).map_err(|_| {
-                PostgresError::Custom(format!("block_number {} exceeds i64 range", block_number))
-            })?;
-            transaction
-                .execute(insert_query, &[&network, &block_number_i64, &block_hash, &parent_hash])
-                .await?;
+        // Fit a PostgreSQL Bind message (<1 GiB), reserving 1 KiB for framing,
+        // statement name and array headers. Each block adds three length words,
+        // a BIGINT and at most two 66-byte hashes. Only split enormous windows.
+        const BYTES_PER_BLOCK: usize = 3 * 4 + 8 + 2 * 66;
+        let available = ((1usize << 30) - 1024).saturating_sub(network.len());
+        let batch_size = available / BYTES_PER_BLOCK;
+
+        // Batch canonical hashes, but keep the original error order for invalid
+        // numbers or strings that could fail during parameter decoding or CHAR(66) assignment.
+        let fits_hash = |s: &str| s.len() <= 66 && s.is_ascii() && !s.contains('\0');
+        if batch_size > 1
+            && corrected_blocks.len() > 1
+            && corrected_blocks.iter().all(|&(n, hash, parent)| {
+                i64::try_from(n).is_ok() && fits_hash(hash) && fits_hash(parent)
+            })
+        {
+            for chunk in corrected_blocks.chunks(batch_size) {
+                let mut numbers = Vec::with_capacity(chunk.len());
+                let mut hashes = Vec::with_capacity(chunk.len());
+                let mut parents = Vec::with_capacity(chunk.len());
+                for &(block_number, block_hash, parent_hash) in chunk {
+                    numbers.push(block_number as i64);
+                    hashes.push(block_hash);
+                    parents.push(parent_hash);
+                }
+                transaction
+                    .execute(
+                        "INSERT INTO rindexer_internal.reorg_block_hashes \
+                        (network, block_number, block_hash, parent_hash) \
+                        SELECT $1, * FROM UNNEST($2::BIGINT[], $3::TEXT[], $4::TEXT[])",
+                        &[&network, &numbers, &hashes, &parents],
+                    )
+                    .await?;
+            }
+        } else {
+            let insert_query = "INSERT INTO rindexer_internal.reorg_block_hashes \
+                 (network, block_number, block_hash, parent_hash) \
+                 VALUES ($1, $2, $3, $4)";
+            for &(block_number, block_hash, parent_hash) in corrected_blocks {
+                let block_number_i64 = i64::try_from(block_number).map_err(|_| {
+                    PostgresError::Custom(format!(
+                        "block_number {} exceeds i64 range",
+                        block_number
+                    ))
+                })?;
+                transaction
+                    .execute(
+                        insert_query,
+                        &[&network, &block_number_i64, &block_hash, &parent_hash],
+                    )
+                    .await?;
+            }
         }
 
         // 4. Drop idempotency claims in the reorged range so a re-included log
