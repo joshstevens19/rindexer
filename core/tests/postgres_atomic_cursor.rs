@@ -126,7 +126,10 @@ async fn failed_cursor_update_rolls_back_the_event_batch() {
     };
     let insert_result =
         client.insert_bulk_with_cursor(EVENT_TABLE, &columns, &rows(150), &broken).await;
-    assert!(insert_result.is_err(), "cursor update against a missing table must fail");
+    // Preserve the UPDATE's undefined_table SQLSTATE, not the aborted-transaction
+    // error a subsequent cursor probe would return if the UPDATE error were ignored.
+    let err = insert_result.unwrap_err();
+    assert!(err.ends_with("(42P01)"), "unexpected cursor error: {err}");
     assert_eq!(event_count(&client).await, 0, "failed cursor update must roll back the rows");
     assert_eq!(cursor_block(&client).await, 0, "cursor must be untouched");
 
