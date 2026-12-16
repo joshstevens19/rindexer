@@ -34,7 +34,7 @@ use crate::{
         EventMessage,
     },
     generate_random_id,
-    helpers::{map_log_params_to_raw_values, parse_log},
+    helpers::{log_parser, map_log_params_to_raw_values},
     manifest::{
         contract::{Contract, ParseAbiError, Table},
         core::{Constants, Manifest},
@@ -508,11 +508,13 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
             // table operations data: (log_params, network, tx_metadata)
             let mut table_events_data: Vec<(Vec<LogParam>, String, TxMetadata)> = Vec::new();
 
+            let inputs = &params.event_info.inputs;
+            let mut parse = log_parser(&params.event);
             let owned_results = match &results {
                 CallbackResult::Event(events) => events
                     .iter()
-                    .filter_map(|result| {
-                        let log = parse_log(&params.event, &result.log)?;
+                    .filter_map(move |result| {
+                        let log = parse(&result.log)?;
 
                         let address = result.tx_information.address;
                         let transaction_hash = result.tx_information.transaction_hash;
@@ -528,10 +530,7 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
                         let log_index = result.tx_information.log_index;
 
                         let event_parameters: Vec<EthereumSqlTypeWrapper> =
-                            map_log_params_to_ethereum_wrapper(
-                                &params.event_info.inputs,
-                                &log.params,
-                            );
+                            map_log_params_to_ethereum_wrapper(inputs, &log.params);
 
                         let contract_address = EthereumSqlTypeWrapper::Address(address);
                         let end_global_parameters = vec![

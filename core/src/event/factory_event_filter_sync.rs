@@ -20,7 +20,7 @@ use crate::{
 };
 use crate::{
     event::{callback_registry::EventResult, config::FactoryEventProcessingConfig},
-    helpers::{get_full_path, parse_log},
+    helpers::{get_full_path, log_parser},
     manifest::storage::CsvDetails,
     simple_file_formatters::csv::AsyncCsvReader,
     AsyncCsvAppender,
@@ -124,10 +124,11 @@ pub async fn update_known_factory_deployed_addresses(
     config: &FactoryEventProcessingConfig,
     events: &[EventResult],
 ) -> Result<(), UpdateKnownFactoryDeployedAddressesError> {
+    let mut parse = log_parser(&config.event);
     let addresses: HashSet<KnownFactoryDeployedAddress> = events
         .iter()
-        .map(|event| {
-            parse_log(&config.event, &event.log).and_then(|log| {
+        .map(move |event| {
+            parse(&event.log).and_then(|log| {
                 config
                     .input_names()
                     .iter()
