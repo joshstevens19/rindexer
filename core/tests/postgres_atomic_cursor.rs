@@ -223,7 +223,7 @@ async fn reorg_inserts_corrected_hashes_in_one_statement() {
 }
 
 #[tokio::test]
-async fn cursor_update_binds_before_the_first_sync() {
+async fn cursor_update_binds_before_the_first_sync_when_supported() {
     use bb8_postgres::PostgresConnectionManager;
     use openssl::ssl::{SslConnector, SslMethod};
     use postgres_openssl::MakeTlsConnector;
@@ -232,8 +232,24 @@ async fn cursor_update_binds_before_the_first_sync() {
         net::{TcpListener, TcpStream},
     };
 
-    let (pg, _) = setup().await;
+    let (pg, direct) = setup().await;
     let port = pg.get_host_port_ipv4(5432).await.unwrap();
+    // Probe the linked driver independently of the cursor code. On 0.7.17+
+    // the inherent method wins and SELECT returns one row; older versions
+    // resolve to this sentinel and prepare the cursor UPDATE separately.
+    #[allow(dead_code)]
+    trait BeforeExecuteTyped {
+        async fn execute_typed(&self, _: &str, _: &[()]) -> Result<u64, tokio_postgres::Error> {
+            Ok(0)
+        }
+    }
+    impl BeforeExecuteTyped for tokio_postgres::Transaction<'_> {}
+
+    let mut connection = direct.raw_connection().await.unwrap();
+    let transaction = connection.transaction().await.unwrap();
+    let expect_bind = transaction.execute_typed("SELECT 1", &[]).await.unwrap() == 1;
+    transaction.rollback().await.unwrap();
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = listener.local_addr().unwrap().port();
     let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel();
@@ -296,7 +312,7 @@ async fn cursor_update_binds_before_the_first_sync() {
             .insert_bulk_with_cursor(EVENT_TABLE, &columns, &rows(1), &cursor(block))
             .await
             .unwrap();
-        assert!(updates.try_recv().unwrap(), "cursor Parse sent a standalone Sync");
+        assert_eq!(updates.try_recv().unwrap(), expect_bind, "Bind before cursor Sync");
     }
     let missing = BulkCursorUpdate { network: "base".into(), ..cursor(200) };
     let err = client
@@ -304,7 +320,7 @@ async fn cursor_update_binds_before_the_first_sync() {
         .await
         .unwrap_err();
     assert!(err.contains("seeded row missing"));
-    assert!(updates.try_recv().unwrap());
+    assert_eq!(updates.try_recv().unwrap(), expect_bind);
     assert_eq!(cursor_block(&client).await, 100);
     assert_eq!(event_count(&client).await, 2);
     proxy.abort();
