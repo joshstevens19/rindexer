@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: save one database round trip per event batch when Postgres commits the rows and `last_synced_block` together (with `tokio-postgres` 0.7.17 or later)
 
 ### Features
 -------------------------------------------------
