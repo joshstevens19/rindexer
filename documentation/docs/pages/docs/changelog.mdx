@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: custom table columns without an explicit `type:` now infer an array type from fixed size array event params (e.g. `uint256[2]` in Curve `AddLiquidity`). Before, `uint256[2]` was inferred as a scalar `uint256` column and `address[2]` failed with `Cannot infer type for column`
 
 ### Features
 -------------------------------------------------
