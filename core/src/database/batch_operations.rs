@@ -41,6 +41,12 @@ pub enum BatchOperationSqlType {
     Bigint,
     DateTime,
     TextArray,
+    SmallintArray,
+    IntegerArray,
+    BigintArray,
+    NumericArray,
+    ByteaArray,
+    BoolArray,
     Custom(&'static str),
 }
 
@@ -60,6 +66,12 @@ impl BatchOperationSqlType {
             BatchOperationSqlType::Bigint => "BIGINT",
             BatchOperationSqlType::DateTime => "TIMESTAMPTZ",
             BatchOperationSqlType::TextArray => "TEXT[]",
+            BatchOperationSqlType::SmallintArray => "SMALLINT[]",
+            BatchOperationSqlType::IntegerArray => "INTEGER[]",
+            BatchOperationSqlType::BigintArray => "BIGINT[]",
+            BatchOperationSqlType::NumericArray => "NUMERIC[]",
+            BatchOperationSqlType::ByteaArray => "BYTEA[]",
+            BatchOperationSqlType::BoolArray => "BOOL[]",
             BatchOperationSqlType::Custom(type_name) => type_name,
         }
     }
@@ -80,6 +92,12 @@ impl BatchOperationSqlType {
             BatchOperationSqlType::Bigint => "Int64",
             BatchOperationSqlType::DateTime => "DateTime('UTC')",
             BatchOperationSqlType::TextArray => "Array(String)",
+            BatchOperationSqlType::SmallintArray => "Array(Int16)",
+            BatchOperationSqlType::IntegerArray => "Array(Int32)",
+            BatchOperationSqlType::BigintArray => "Array(Int64)",
+            BatchOperationSqlType::NumericArray => "Array(String)",
+            BatchOperationSqlType::ByteaArray => "Array(String)",
+            BatchOperationSqlType::BoolArray => "Array(Bool)",
             BatchOperationSqlType::Custom(type_name) => type_name,
         }
     }
@@ -88,8 +106,16 @@ impl BatchOperationSqlType {
     /// `(array_agg(col))[1]` in GROUP BY aggregation (array_agg over arrays
     /// adds a dimension, so `[1]` yields NULL); they use MAX instead.
     pub fn is_array(&self) -> bool {
-        matches!(self, BatchOperationSqlType::TextArray)
-            || matches!(self, BatchOperationSqlType::Custom(t) if t.contains("[]"))
+        matches!(
+            self,
+            BatchOperationSqlType::TextArray
+                | BatchOperationSqlType::SmallintArray
+                | BatchOperationSqlType::IntegerArray
+                | BatchOperationSqlType::BigintArray
+                | BatchOperationSqlType::NumericArray
+                | BatchOperationSqlType::ByteaArray
+                | BatchOperationSqlType::BoolArray
+        ) || matches!(self, BatchOperationSqlType::Custom(t) if t.contains("[]"))
     }
 
     /// Returns the PostgreSQL type for binary COPY operations.
@@ -108,6 +134,12 @@ impl BatchOperationSqlType {
             BatchOperationSqlType::Bigint => PgType::INT8,
             BatchOperationSqlType::DateTime => PgType::TIMESTAMPTZ,
             BatchOperationSqlType::TextArray => PgType::TEXT_ARRAY,
+            BatchOperationSqlType::SmallintArray => PgType::INT2_ARRAY,
+            BatchOperationSqlType::IntegerArray => PgType::INT4_ARRAY,
+            BatchOperationSqlType::BigintArray => PgType::INT8_ARRAY,
+            BatchOperationSqlType::NumericArray => PgType::NUMERIC_ARRAY,
+            BatchOperationSqlType::ByteaArray => PgType::BYTEA_ARRAY,
+            BatchOperationSqlType::BoolArray => PgType::BOOL_ARRAY,
             // For custom types, default to TEXT - the value's to_type() will be used
             BatchOperationSqlType::Custom(_) => PgType::TEXT,
         }
