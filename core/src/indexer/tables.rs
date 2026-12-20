@@ -3093,6 +3093,74 @@ fn extract_value_from_event(
     }
 }
 
+/// Converts the elements of a `T[]` / `T[N]` value to the wrapper of a native SQL array, matching
+/// `ColumnType::to_postgres_type` and `ColumnType::to_clickhouse_type` for the element type.
+///
+/// Nested arrays (`T[N][M]`) are flattened, as their column type is a one dimensional array.
+fn array_to_wrapper(items: &[DynSolValue], inner_type: &ColumnType) -> EthereumSqlTypeWrapper {
+    fn flatten<'a>(items: &'a [DynSolValue], out: &mut Vec<&'a DynSolValue>) {
+        for item in items {
+            match item {
+                DynSolValue::Array(nested) | DynSolValue::FixedArray(nested) => {
+                    flatten(nested, out)
+                }
+                _ => out.push(item),
+            }
+        }
+    }
+
+    let mut elements = Vec::with_capacity(items.len());
+    flatten(items, &mut elements);
+
+    // Elements go through the scalar conversion, so `uint64[]` accepts what `uint64` accepts.
+    macro_rules! collect {
+        ($vec:ident, $scalar:ident) => {
+            EthereumSqlTypeWrapper::$vec(
+                elements
+                    .iter()
+                    .filter_map(|item| match dyn_sol_value_to_wrapper(item, inner_type) {
+                        EthereumSqlTypeWrapper::$scalar(value) => Some(value),
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        };
+    }
+
+    match inner_type {
+        ColumnType::Address => collect!(VecAddress, Address),
+        ColumnType::Bool => collect!(VecBool, Bool),
+        ColumnType::String => collect!(VecString, String),
+        ColumnType::Uint8 => collect!(VecU8, U8),
+        ColumnType::Uint16 => collect!(VecU16, U16),
+        ColumnType::Uint32 => collect!(VecU32, U32),
+        ColumnType::Uint64 => collect!(VecU64, U64BigInt),
+        ColumnType::Uint128 | ColumnType::Uint256 => collect!(VecU256Numeric, U256Numeric),
+        ColumnType::Int8 => collect!(VecI8, I8),
+        ColumnType::Int16 => collect!(VecI16, I16),
+        ColumnType::Int32 => collect!(VecI32, I32),
+        ColumnType::Int64 => collect!(VecI64, I64),
+        ColumnType::Int128 | ColumnType::Int256 => collect!(VecI256Numeric, I256Numeric),
+        ColumnType::Bytes | ColumnType::Bytes32 => EthereumSqlTypeWrapper::VecBytes(
+            elements
+                .iter()
+                .filter_map(|item| match item {
+                    DynSolValue::Bytes(bytes) => Some(Bytes::copy_from_slice(bytes)),
+                    DynSolValue::FixedBytes(word, size) => {
+                        Some(Bytes::copy_from_slice(&word[..*size]))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        ),
+        // There is no wrapper for an array of timestamps, and no Solidity type is inferred as one.
+        // `flatten` leaves no nested arrays.
+        ColumnType::Timestamp | ColumnType::Array(_) => EthereumSqlTypeWrapper::VecString(
+            elements.iter().map(|item| format!("{item:?}")).collect(),
+        ),
+    }
+}
+
 /// Converts a DynSolValue to the appropriate EthereumSqlTypeWrapper.
 /// Uses PostgreSQL-compatible types (U256Numeric for NUMERIC, U64BigInt for BIGINT).
 fn dyn_sol_value_to_wrapper(
@@ -3138,28 +3206,11 @@ fn dyn_sol_value_to_wrapper(
                 EthereumSqlTypeWrapper::U256Numeric(*val)
             }
         }
-        // Array types - convert to VecAddress or serialize as JSON
-        (DynSolValue::Array(items), ColumnType::Array(inner_type)) => {
-            // Handle address arrays specially since we have VecAddress
-            if **inner_type == ColumnType::Address {
-                let addresses: Vec<Address> = items
-                    .iter()
-                    .filter_map(|item| {
-                        if let DynSolValue::Address(addr) = item {
-                            Some(*addr)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                EthereumSqlTypeWrapper::VecAddress(addresses)
-            } else {
-                // For other array types, serialize as JSON string
-                let json_array: Vec<String> =
-                    items.iter().map(|item| format!("{:?}", item)).collect();
-                EthereumSqlTypeWrapper::String(format!("{:?}", json_array))
-            }
-        }
+        // Alloy decodes `T[]` as `Array` and `T[N]` as `FixedArray`
+        (
+            DynSolValue::Array(items) | DynSolValue::FixedArray(items),
+            ColumnType::Array(inner_type),
+        ) => array_to_wrapper(items, inner_type),
         // Small integer types - use proper wrapper for binary serialization
         (DynSolValue::Uint(val, _), ColumnType::Uint8) => {
             EthereumSqlTypeWrapper::U8(val.to::<u8>())
@@ -4114,8 +4165,23 @@ fn column_type_to_batch_sql_type(column_type: &ColumnType) -> BatchOperationSqlT
         ColumnType::String => BatchOperationSqlType::Text,
         ColumnType::Bool => BatchOperationSqlType::Bool,
         ColumnType::Timestamp => BatchOperationSqlType::DateTime,
-        // All array types use TEXT[] for simplicity
-        ColumnType::Array(_) => BatchOperationSqlType::TextArray,
+        // Must match `ColumnType::to_postgres_type`, Postgres has no implicit cast between arrays
+        ColumnType::Array(inner) => match **inner {
+            ColumnType::Uint8 | ColumnType::Uint16 | ColumnType::Int8 | ColumnType::Int16 => {
+                BatchOperationSqlType::SmallintArray
+            }
+            ColumnType::Uint32 | ColumnType::Int32 => BatchOperationSqlType::IntegerArray,
+            ColumnType::Uint64 | ColumnType::Int64 => BatchOperationSqlType::BigintArray,
+            ColumnType::Uint128 | ColumnType::Uint256 | ColumnType::Int128 | ColumnType::Int256 => {
+                BatchOperationSqlType::NumericArray
+            }
+            ColumnType::Bytes | ColumnType::Bytes32 => BatchOperationSqlType::ByteaArray,
+            ColumnType::Bool => BatchOperationSqlType::BoolArray,
+            ColumnType::Address
+            | ColumnType::String
+            | ColumnType::Timestamp
+            | ColumnType::Array(_) => BatchOperationSqlType::TextArray,
+        },
     }
 }
 
@@ -6058,6 +6124,35 @@ mod tests {
     // =========================================================================
     // Tests for dyn_sol_value_to_json
     // =========================================================================
+
+    #[test]
+    fn test_fixed_size_array_to_wrapper() {
+        let uint = |v: u64| DynSolValue::Uint(U256::from(v), 256);
+        let uints = ColumnType::Array(Box::new(ColumnType::Uint256));
+
+        // `uint256[2]`, with the ClickHouse literal it is inserted as
+        let wrapper =
+            dyn_sol_value_to_wrapper(&DynSolValue::FixedArray(vec![uint(1), uint(2)]), &uints);
+        assert!(matches!(&wrapper, EthereumSqlTypeWrapper::VecU256Numeric(v) if v.len() == 2));
+        assert_eq!(wrapper.to_clickhouse_value(), "[1, 2]");
+
+        // `uint256[2][2]` is stored flat, its column type is `uint256[]`
+        let nested = DynSolValue::FixedArray(vec![
+            DynSolValue::FixedArray(vec![uint(1), uint(2)]),
+            DynSolValue::FixedArray(vec![uint(3), uint(4)]),
+        ]);
+        assert_eq!(dyn_sol_value_to_wrapper(&nested, &uints).to_clickhouse_value(), "[1, 2, 3, 4]");
+
+        // `bytes4[1]` keeps only its 4 bytes
+        let mut word = B256::ZERO;
+        word[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let selectors = DynSolValue::FixedArray(vec![DynSolValue::FixedBytes(word, 4)]);
+        assert_eq!(
+            dyn_sol_value_to_wrapper(&selectors, &ColumnType::Array(Box::new(ColumnType::Bytes)))
+                .to_clickhouse_value(),
+            "['0xdeadbeef']"
+        );
+    }
 
     #[test]
     fn test_dyn_sol_value_to_json_address() {
