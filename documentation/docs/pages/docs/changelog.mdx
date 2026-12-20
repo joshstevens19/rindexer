@@ -5,7 +5,9 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: save one database round trip per event batch when Postgres commits the rows and `last_synced_block` together (with `tokio-postgres` 0.7.17 or later)
 - fix: custom table columns without an explicit `type:` now infer an array type from fixed size array event params (e.g. `uint256[2]` in Curve `AddLiquidity`). Before, `uint256[2]` was inferred as a scalar `uint256` column and `address[2]` failed with `Cannot infer type for column`
+- fix: custom table columns now write arrays as native arrays of their column type (e.g. `NUMERIC[]` for `uint256[]`). Before, fixed size arrays and arrays of anything other than `address` were written as a debug string, which failed on insert
 
 ### Features
 -------------------------------------------------
