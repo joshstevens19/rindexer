@@ -2846,7 +2846,9 @@ fn resolve_field_path(field_path: &str, log_params: &[LogParam]) -> Option<DynSo
             // First try numeric index for raw tuple access
             if let Ok(idx) = segment.parse::<usize>() {
                 current_value = match &current_value {
-                    DynSolValue::Tuple(items) => items.get(idx)?.clone(),
+                    DynSolValue::Tuple(items) | DynSolValue::CustomStruct { tuple: items, .. } => {
+                        items.get(idx)?.clone()
+                    }
                     _ => return None,
                 };
                 // Update components to the nested field's components
@@ -2861,7 +2863,9 @@ fn resolve_field_path(field_path: &str, log_params: &[LogParam]) -> Option<DynSo
                     current_components.iter().enumerate().find(|(_, p)| p.name == *segment)?;
 
                 current_value = match &current_value {
-                    DynSolValue::Tuple(items) => items.get(idx)?.clone(),
+                    DynSolValue::Tuple(items) | DynSolValue::CustomStruct { tuple: items, .. } => {
+                        items.get(idx)?.clone()
+                    }
                     _ => return None,
                 };
                 // Update components to the nested field's components
@@ -3421,7 +3425,7 @@ fn dyn_sol_value_to_json(value: &DynSolValue) -> Value {
         DynSolValue::String(s) => json!(s),
         DynSolValue::Bytes(b) => json!(format!("0x{}", hex::encode(b))),
         DynSolValue::FixedBytes(b, _) => json!(format!("0x{}", hex::encode(b))),
-        DynSolValue::Tuple(values) => {
+        DynSolValue::Tuple(values) | DynSolValue::CustomStruct { tuple: values, .. } => {
             // Convert tuple to object with index keys
             let obj: serde_json::Map<String, Value> = values
                 .iter()

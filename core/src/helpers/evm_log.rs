@@ -73,7 +73,7 @@ fn map_token_to_raw_values(token: &DynSolValue) -> Vec<String> {
             let values: Vec<String> = tokens.iter().flat_map(map_token_to_raw_values).collect();
             vec![format!("[{}]", values.join(", "))]
         }
-        DynSolValue::Tuple(tokens) => {
+        DynSolValue::Tuple(tokens) | DynSolValue::CustomStruct { tuple: tokens, .. } => {
             let mut values = vec![];
             for token in tokens {
                 values.extend(map_token_to_raw_values(token));
@@ -82,9 +82,7 @@ fn map_token_to_raw_values(token: &DynSolValue) -> Vec<String> {
         }
         _ => {
             error!("Error parsing unsupported token {:?}", token);
-            unimplemented!(
-                "Functions and CustomStruct are not supported yet for `map_token_to_raw_values`"
-            );
+            unimplemented!("Functions are not supported yet for `map_token_to_raw_values`");
         }
     }
 }
