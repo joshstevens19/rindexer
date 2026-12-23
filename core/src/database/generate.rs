@@ -546,8 +546,14 @@ pub fn compact_table_name_if_needed(table_name: String) -> String {
         let hash = hash_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let hash_prefix = &hash[0..10];
 
-        // Preserve the beginning of the original name, but leave room for the hash
-        let preserved_length = 63 - 11; // 10 for hash plus 1 for underscore
+        // Preserve the beginning of the original name, but leave room for the hash.
+        // Walk back to a char boundary so a multi-byte name (a non-ASCII contract,
+        // event or input name reaches here unchanged) never slices mid-character and
+        // panics; `63` is a byte budget, so the prefix stays within it either way.
+        let mut preserved_length = 63 - 11; // 10 for hash plus 1 for underscore
+        while !table_name.is_char_boundary(preserved_length) {
+            preserved_length -= 1;
+        }
         let prefix = &table_name[0..preserved_length];
 
         return format!("{prefix}_{hash_prefix}");
@@ -634,6 +640,24 @@ mod tests {
     use super::*;
     use crate::indexer::Indexer;
     use crate::manifest::native_transfer::NativeTransfers;
+
+    #[test]
+    fn compact_table_name_if_needed_handles_multibyte_names() {
+        // Short names pass through untouched.
+        assert_eq!(compact_table_name_if_needed("short_table".to_string()), "short_table");
+
+        // Long ASCII names compact to a 52-byte prefix + '_' + 10-char hash = 63 bytes.
+        let compacted = compact_table_name_if_needed("a".repeat(100));
+        assert_eq!(compacted.len(), 63);
+        assert!(compacted.starts_with(&"a".repeat(52)));
+
+        // A long name with multi-byte characters reaches this function unchanged
+        // (camel_to_snake keeps non-ASCII alphanumerics). The 52-byte cut lands inside
+        // a 3-byte char here, which previously panicked on a non-char-boundary slice.
+        let compacted = compact_table_name_if_needed("\u{4f60}".repeat(30)); // 90 bytes
+        assert!(compacted.len() <= 63, "must stay within the 63-byte identifier budget");
+        assert_eq!(compacted.matches('_').count(), 1, "only the hash separator underscore");
+    }
 
     /// Raw event tables must be created for events that drive custom tables
     /// even without include_events — the runtime stores raw events for them
