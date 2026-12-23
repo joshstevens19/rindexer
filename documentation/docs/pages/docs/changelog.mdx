@@ -6,6 +6,7 @@
 ### Bug fixes
 -------------------------------------------------
 - fix: **long non-ASCII table names no longer panic** — when a generated table name exceeds Postgres's 63-byte identifier limit it is shortened to a prefix plus a hash, but the prefix was taken at a fixed byte offset. If a contract, indexer, event or input name pushed the name over the limit and a multi-byte character straddled that offset, the shortening panicked with `byte index 52 is not a char boundary`. The prefix is now cut at the nearest character boundary within the same byte budget, so the identifier still fits and pure-ASCII names shorten to exactly the same value as before.
+- fix: RPC and HyperSync metrics now use the configured `networks[].name` for the `network` label instead of alloy's built-in chain name — `rindexer_rpc_requests_total`, `rindexer_rpc_request_duration_seconds`, and the `rindexer_hypersync_*` metrics labelled their `network` with `Chain::to_string()` (e.g. `arbitrum`, or the numeric chain id for unknown chains), so the label did not match the indexing metrics and could not be used as a single Grafana dashboard variable. Dashboards and alerts that filtered these metrics by a built-in chain name need to switch to the configured network name ([#462](https://github.com/joshstevens19/rindexer/issues/462))
 - fix: save one database round trip per event batch when Postgres commits the rows and `last_synced_block` together (with `tokio-postgres` 0.7.17 or later)
 
 ### Features
