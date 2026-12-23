@@ -57,7 +57,7 @@ use crate::{
 };
 use alloy::{
     dyn_abi::DynSolValue,
-    primitives::{Address, B256, U256},
+    primitives::{Address, B256, I256, U256},
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use testcontainers::{runners::AsyncRunner, ContainerAsync};
@@ -1278,6 +1278,121 @@ async fn insert_only_table_copyin_is_atomic() {
     );
     assert_eq!(harness.raw_count().await, events.len() as i64);
     assert_eq!(harness.cursor_block().await, Some(to_block(&events) as i64));
+}
+
+/// Array event params land in native Postgres arrays, on both the binary COPY path (insert)
+/// and the typed parameter path (upsert). Alloy decodes `T[N]` as `FixedArray`, not `Array`.
+#[tokio::test]
+async fn array_columns_are_written_as_native_arrays() {
+    const COLUMNS: &str = r#"
+  - name: amounts
+    type: uint256[]
+  - name: deltas
+    type: int256[]
+  - name: ticks
+    type: int32[]
+  - name: stamps
+    type: uint64[]
+  - name: kinds
+    type: uint8[]
+  - name: tokens
+    type: address[]
+  - name: ids
+    type: bytes32[]
+  - name: flags
+    type: bool[]
+  - name: names
+    type: string[]"#;
+    const SET: &str = r#"
+          - { column: amounts, action: set, value: $amounts }
+          - { column: deltas, action: set, value: $deltas }
+          - { column: ticks, action: set, value: $ticks }
+          - { column: stamps, action: set, value: $stamps }
+          - { column: kinds, action: set, value: $kinds }
+          - { column: tokens, action: set, value: $tokens }
+          - { column: ids, action: set, value: $ids }
+          - { column: flags, action: set, value: $flags }
+          - { column: names, action: set, value: $names }"#;
+
+    let harness = Harness::start("arrays", "Arrays", None).await;
+    let inserted = harness.runtime(parse_table(&format!(
+        "name: array_log\ncolumns:{COLUMNS}\nevents:\n  - event: Arrays\n    operations:\n      - type: insert\n        set:{SET}\n"
+    )));
+    let upserted = harness.runtime(parse_table(&format!(
+        "name: array_latest\ncolumns:\n  - name: pool\n    type: address{COLUMNS}\nevents:\n  - event: Arrays\n    operations:\n      - type: upsert\n        where:\n          pool: $pool\n        set:{SET}\n"
+    )));
+    harness.create_table(&inserted).await;
+    harness.create_table(&upserted).await;
+    let names = [inserted.full_table_name.clone(), upserted.full_table_name.clone()];
+    let tables = [inserted, upserted];
+
+    let int = |v: i64, bits| DynSolValue::Int(I256::try_from(v).unwrap(), bits);
+    let uint = |v: u64, bits| DynSolValue::Uint(U256::from(v), bits);
+    let event = |block: u64, array: fn(Vec<DynSolValue>) -> DynSolValue| {
+        let params = [
+            ("pool", DynSolValue::Address(addr(0xA1))),
+            ("amounts", array(vec![DynSolValue::Uint(U256::MAX, 256), uint(0, 256)])),
+            ("deltas", array(vec![DynSolValue::Int(I256::MIN, 256), int(7, 256)])),
+            ("ticks", array(vec![int(-887_272, 24), int(887_272, 24)])),
+            ("stamps", array(vec![uint(1, 64), uint(2, 64)])),
+            ("kinds", array(vec![uint(0, 8), uint(255, 8)])),
+            (
+                "tokens",
+                array(vec![DynSolValue::Address(addr(0xB1)), DynSolValue::Address(addr(0xB2))]),
+            ),
+            (
+                "ids",
+                array(vec![
+                    DynSolValue::FixedBytes(B256::repeat_byte(0x11), 32),
+                    DynSolValue::FixedBytes(B256::ZERO, 32),
+                ]),
+            ),
+            ("flags", array(vec![DynSolValue::Bool(true), DynSolValue::Bool(false)])),
+            (
+                "names",
+                array(vec![
+                    DynSolValue::String("a, \"b\"".into()),
+                    DynSolValue::String("c".into()),
+                ]),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, value)| LogParam::new(name.to_string(), value))
+        .collect();
+        (params, NETWORK.to_string(), metadata(block, 0))
+    };
+    // two events on the same key, so the upsert also aggregates arrays within a batch
+    let events =
+        [event(BASE_BLOCK, DynSolValue::FixedArray), event(BASE_BLOCK + 1, DynSolValue::Array)];
+    harness.run_batch(&tables, "Arrays", &events).await.expect("array columns must be written");
+
+    let conn = harness.client.raw_connection().await.expect("pool checkout failed");
+    for (table, expected_rows) in names.iter().zip([2, 1]) {
+        let rows = conn
+            .query(
+                &format!(
+                    r#"SELECT amounts[1]::text, amounts[2]::text, deltas[1]::text, deltas[2]::text,
+                              ticks, stamps, kinds, tokens, ids, flags, names FROM {table}"#
+                ),
+                &[],
+            )
+            .await
+            .expect("failed to read the arrays back");
+        assert_eq!(rows.len(), expected_rows, "{table}");
+        for row in rows {
+            assert_eq!(row.get::<_, String>(0), U256::MAX.to_string());
+            assert_eq!(row.get::<_, String>(1), "0");
+            assert_eq!(row.get::<_, String>(2), I256::MIN.to_string());
+            assert_eq!(row.get::<_, String>(3), "7");
+            assert_eq!(row.get::<_, Vec<i32>>(4), [-887_272, 887_272]);
+            assert_eq!(row.get::<_, Vec<i64>>(5), [1, 2]);
+            assert_eq!(row.get::<_, Vec<i16>>(6), [0, 255]);
+            assert_eq!(row.get::<_, Vec<String>>(7), [hex(addr(0xB1)), hex(addr(0xB2))]);
+            assert_eq!(row.get::<_, Vec<Vec<u8>>>(8), [vec![0x11; 32], vec![0; 32]]);
+            assert_eq!(row.get::<_, Vec<bool>>(9), [true, false]);
+            assert_eq!(row.get::<_, Vec<String>>(10), ["a, \"b\"", "c"]);
+        }
+    }
 }
 
 /// A set-only upsert keeps `rindexer_sequence_id` semantics inside the transaction: the
