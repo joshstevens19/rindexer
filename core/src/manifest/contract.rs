@@ -894,8 +894,9 @@ impl ColumnType {
 
     /// Infer column type from a Solidity ABI type string (e.g., "uint256", "address", "address[]").
     pub fn from_solidity_type(solidity_type: &str) -> Option<Self> {
-        let is_array = solidity_type.ends_with("[]");
-        let base_type = solidity_type.trim_end_matches("[]");
+        // covers dynamic `T[]` and fixed size `T[N]` arrays
+        let (base_type, is_array) =
+            solidity_type.split_once('[').map_or((solidity_type, false), |(base, _)| (base, true));
 
         let base = match base_type {
             "address" => ColumnType::Address,
@@ -1923,6 +1924,23 @@ mod tests {
         assert_eq!(
             ColumnType::from_solidity_type("uint256[]"),
             Some(ColumnType::Array(Box::new(ColumnType::Uint256)))
+        );
+    }
+
+    #[test]
+    fn test_from_solidity_type_fixed_size_array() {
+        // e.g. `uint256[2] token_amounts` in Curve `AddLiquidity`
+        assert_eq!(
+            ColumnType::from_solidity_type("uint256[2]"),
+            Some(ColumnType::Array(Box::new(ColumnType::Uint256)))
+        );
+        assert_eq!(
+            ColumnType::from_solidity_type("address[2]"),
+            Some(ColumnType::Array(Box::new(ColumnType::Address)))
+        );
+        assert_eq!(
+            ColumnType::from_solidity_type("bytes32[3]"),
+            Some(ColumnType::Array(Box::new(ColumnType::Bytes32)))
         );
     }
 

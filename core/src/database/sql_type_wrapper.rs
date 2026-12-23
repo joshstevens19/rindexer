@@ -98,6 +98,7 @@ pub enum EthereumSqlTypeWrapper {
     VecU256Numeric(Vec<U256>),
     VecI256(Vec<I256>),
     VecI256Bytes(Vec<I256>),
+    VecI256Numeric(Vec<I256>),
 
     // 512-bit integers
     U512(U512),
@@ -207,6 +208,7 @@ impl EthereumSqlTypeWrapper {
             EthereumSqlTypeWrapper::VecU256Numeric(_) => "VecU256Numeric",
             EthereumSqlTypeWrapper::VecI256(_) => "VecI256",
             EthereumSqlTypeWrapper::VecI256Bytes(_) => "VecI256Bytes",
+            EthereumSqlTypeWrapper::VecI256Numeric(_) => "VecI256Numeric",
 
             // 512-bit integers
             EthereumSqlTypeWrapper::U512(_) => "U512",
@@ -319,6 +321,7 @@ impl EthereumSqlTypeWrapper {
             EthereumSqlTypeWrapper::VecU256Numeric(_) => PgType::NUMERIC_ARRAY,
             EthereumSqlTypeWrapper::VecI256(_) => PgType::VARCHAR_ARRAY,
             EthereumSqlTypeWrapper::VecI256Bytes(_) => PgType::BYTEA_ARRAY,
+            EthereumSqlTypeWrapper::VecI256Numeric(_) => PgType::NUMERIC_ARRAY,
 
             // 512-bit integers
             EthereumSqlTypeWrapper::U512(_) => PgType::TEXT,
@@ -574,6 +577,9 @@ impl EthereumSqlTypeWrapper {
                 format!("[{}]", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "))
             }
             EthereumSqlTypeWrapper::I256Numeric(val) => val.to_string(),
+            EthereumSqlTypeWrapper::VecI256Numeric(values) => {
+                format!("[{}]", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "))
+            }
 
             // U256Bytes / I256Bytes / AddressBytes — serialize as hex string
             EthereumSqlTypeWrapper::U256Bytes(val)
@@ -825,6 +831,12 @@ impl ToSql for EthereumSqlTypeWrapper {
                 Decimal::to_sql(&Decimal::from(*value), ty, out)
             }
             EthereumSqlTypeWrapper::I64(value) => value.to_sql(ty, out),
+            // `uint64[]` custom table columns are BIGINT[], see `ColumnType::to_postgres_type`
+            EthereumSqlTypeWrapper::VecU64(values)
+                if *ty == PgType::INT8_ARRAY && !values.is_empty() =>
+            {
+                values.iter().map(|&value| value as i64).collect::<Vec<_>>().to_sql(ty, out)
+            }
             EthereumSqlTypeWrapper::VecU64(values) => Self::serialize_vec_decimal(values, ty, out),
             EthereumSqlTypeWrapper::VecI64(values) => {
                 if values.is_empty() {
@@ -904,6 +916,11 @@ impl ToSql for EthereumSqlTypeWrapper {
                 let abs_value: U256 =
                     if is_negative { value.abs().into_raw() } else { value.into_raw() };
                 Self::write_u256_numeric_to_postgres(abs_value, is_negative, out)
+            }
+            EthereumSqlTypeWrapper::VecI256Numeric(values) => {
+                Self::serialize_numeric_u256_array(values, out, |v| {
+                    (v.unsigned_abs(), v.is_negative())
+                })
             }
             EthereumSqlTypeWrapper::I256Nullable(value) => {
                 if value.is_zero() {
@@ -2015,6 +2032,7 @@ pub fn map_ethereum_wrapper_to_json(
                         json!(i.to_string())
                     }
                     EthereumSqlTypeWrapper::VecI256(i256s)
+                    | EthereumSqlTypeWrapper::VecI256Numeric(i256s)
                     | EthereumSqlTypeWrapper::VecI256Bytes(i256s) => {
                         json!(i256s.iter().map(|i| i.to_string()).collect::<Vec<_>>())
                     }
