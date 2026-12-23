@@ -186,6 +186,11 @@ pub struct JsonRpcCachedProvider {
     cache: Mutex<Option<(Instant, Arc<AnyRpcBlock>)>>,
     is_zk_chain: bool,
     pub chain: Chain,
+    /// The network name as configured in `rindexer.yaml` (`networks[].name`). Used as the
+    /// `network` label on RPC metrics so it matches the indexing metrics, instead of alloy's
+    /// `Chain::to_string()` which resolves to a built-in name (e.g. `arbitrum`) for known chains
+    /// and the numeric chain id for unknown ones. See issue #462.
+    network_name: String,
     block_poll_frequency: Option<BlockPollFrequency>,
     address_filtering: Option<AddressFiltering>,
     pub max_block_range: Option<U64>,
@@ -295,6 +300,12 @@ fn is_known_zk_evm_compatible_chain(chain: Chain) -> Option<bool> {
 }
 
 impl JsonRpcCachedProvider {
+    /// The configured `networks[].name` for this provider, used as the `network` label on RPC
+    /// metrics so it stays consistent with the indexing metrics (#462).
+    pub fn network_name(&self) -> &str {
+        &self.network_name
+    }
+
     /// Return a duration for block poll caching based on user configuration.
     fn block_poll_frequency(&self) -> Duration {
         let Some(block_poll_frequency) = self.block_poll_frequency else {
@@ -335,7 +346,7 @@ impl JsonRpcCachedProvider {
         }
 
         let start = Instant::now();
-        let network = self.chain.to_string();
+        let network = self.network_name.as_str();
 
         let result = self
             .provider
@@ -346,7 +357,7 @@ impl JsonRpcCachedProvider {
 
         // Record RPC metrics for both success and failure (only when we actually call RPC, not from cache)
         let duration = start.elapsed().as_secs_f64();
-        rpc_metrics::record_rpc_request(&network, "eth_getBlockByNumber", result.is_ok(), duration);
+        rpc_metrics::record_rpc_request(network, "eth_getBlockByNumber", result.is_ok(), duration);
 
         // Now propagate the error if any
         let latest_block = result?;
@@ -677,7 +688,7 @@ impl JsonRpcCachedProvider {
         event_filter: &RindexerEventFilter,
     ) -> Result<Vec<Log>, ProviderError> {
         let start = Instant::now();
-        let network = self.chain.to_string();
+        let network = self.network_name.as_str();
 
         let addresses = event_filter.contract_addresses().await;
 
@@ -722,7 +733,7 @@ impl JsonRpcCachedProvider {
 
         // Record RPC metrics
         let duration = start.elapsed().as_secs_f64();
-        rpc_metrics::record_rpc_request(&network, "eth_getLogs", logs.is_ok(), duration);
+        rpc_metrics::record_rpc_request(network, "eth_getLogs", logs.is_ok(), duration);
 
         logs
     }
@@ -853,6 +864,7 @@ impl JsonRpcCachedProvider {
             cache: Mutex::new(None),
             is_zk_chain,
             chain,
+            network_name: chain.to_string(),
             block_poll_frequency: None,
             address_filtering,
             max_block_range: None,
@@ -1675,7 +1687,7 @@ pub async fn create_client_with_shared_tip_logs(
 
     let provider = Arc::new(provider);
     let shared_tip_logs = match shared_tip_logs {
-        Some(settings) => Some(shared_tip_logs_handle(chain, Arc::clone(&provider), settings)),
+        Some(settings) => Some(shared_tip_logs_handle(network, Arc::clone(&provider), settings)),
         None => {
             info!("shared tip logs disabled for {chain}");
             None
@@ -1688,6 +1700,7 @@ pub async fn create_client_with_shared_tip_logs(
         max_block_range,
         client,
         chain,
+        network_name: network.to_string(),
         is_zk_chain,
         block_poll_frequency,
         address_filtering,
@@ -1698,18 +1711,20 @@ pub async fn create_client_with_shared_tip_logs(
 }
 
 /// Builds the network's shared tip-block cache and logs the boot line operators grep for.
+///
+/// `network` is the configured `networks[].name`, so the shared tip-log `eth_getLogs` /
+/// `eth_getBlockByHash` metrics carry the same `network` label as the rest of the provider (#462).
 fn shared_tip_logs_handle(
-    chain: Chain,
+    network: &str,
     provider: Arc<RindexerProvider>,
     settings: SharedTipLogsSettings,
 ) -> Arc<SharedTipLogs> {
-    let network = chain.to_string();
     info!(
         "shared tip logs enabled for {network} (empty_retry_deadline_ms={}, cache_blocks={}, bloom_trusted={})",
         settings.empty_retry_deadline_ms, settings.cache_blocks, settings.bloom_trusted
     );
-    let source = RpcBlockLogsSource { network: network.clone(), provider };
-    SharedTipLogs::new(&network, Arc::new(source), settings)
+    let source = RpcBlockLogsSource { network: network.to_string(), provider };
+    SharedTipLogs::new(network, Arc::new(source), settings)
 }
 
 pub async fn get_chain_id(rpc_url: &str) -> Result<U256, RpcError<TransportErrorKind>> {
@@ -2114,6 +2129,54 @@ mod tests {
         // No response pushed — should return Err
         let result = provider.get_latest_block().await;
         assert!(result.is_err(), "expected Err when asserter queue is empty");
+    }
+
+    // Regression test for #462: RPC metrics must be labelled with the configured
+    // `networks[].name`, not alloy's `Chain::to_string()` (which is a built-in name such as
+    // `arbitrum` for known chains and the numeric id for unknown ones). Otherwise the `network`
+    // label is inconsistent with the indexing metrics and unusable as a single Grafana variable.
+    #[tokio::test]
+    async fn rpc_metrics_use_configured_network_name_not_chain_name() {
+        use crate::metrics::definitions::RPC_REQUESTS_TOTAL;
+
+        // chain id 42161 (Arbitrum) has a built-in alloy name that differs from a configured one.
+        let (mut provider, asserter) = JsonRpcCachedProvider::mock_with_asserter(42161);
+        let configured = "metrics-cfg-462";
+        Arc::get_mut(&mut provider).unwrap().network_name = configured.to_string();
+
+        let chain_label = provider.chain.to_string();
+        assert_ne!(
+            chain_label, configured,
+            "test needs alloy's chain name to differ from the configured name"
+        );
+
+        let labels_configured = [configured, "eth_getBlockByNumber", "success"];
+        let labels_chain = [chain_label.as_str(), "eth_getBlockByNumber", "success"];
+        let configured_before = RPC_REQUESTS_TOTAL.with_label_values(&labels_configured).get();
+        let chain_before = RPC_REQUESTS_TOTAL.with_label_values(&labels_chain).get();
+
+        let block = make_block(500);
+        asserter.push_success(&Some(&block));
+        provider.get_latest_block().await.unwrap();
+
+        assert_eq!(
+            RPC_REQUESTS_TOTAL.with_label_values(&labels_configured).get(),
+            configured_before + 1.0,
+            "RPC metrics must be labelled with the configured network name"
+        );
+        assert_eq!(
+            RPC_REQUESTS_TOTAL.with_label_values(&labels_chain).get(),
+            chain_before,
+            "RPC metrics must not fall back to alloy's Chain::to_string() name"
+        );
+
+        // The cached second read must not record another RPC request under any label.
+        provider.get_latest_block().await.unwrap();
+        assert_eq!(
+            RPC_REQUESTS_TOTAL.with_label_values(&labels_configured).get(),
+            configured_before + 1.0,
+            "a cached latest-block read must not record a new RPC request"
+        );
     }
 
     fn make_log_at(block_number: u64, log_index: u64) -> Log {
