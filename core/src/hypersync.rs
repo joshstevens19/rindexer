@@ -297,7 +297,10 @@ impl HypersyncProvider {
     /// The head feed, started on first use.
     fn head_feed(&self) -> Option<&HeadFeed> {
         let head = self.head.as_ref()?;
-        Some(head.feed.get_or_init(|| spawn_head_feed(&self.client, self.rpc.chain.to_string())))
+        Some(
+            head.feed
+                .get_or_init(|| spawn_head_feed(&self.client, self.rpc.network_name().to_string())),
+        )
     }
 
     /// Whether the HyperSync archive has fully ingested `to_block`.
@@ -360,7 +363,7 @@ impl HypersyncProvider {
         let (Some(head), Some(feed)) = (self.head.as_ref(), self.head_feed()) else {
             return false;
         };
-        let network = self.rpc.chain.to_string();
+        let network = self.rpc.network_name();
 
         let mut state = feed.state.clone();
         let on_stream = state.wait_for(|s| match s {
@@ -390,11 +393,11 @@ impl HypersyncProvider {
             Ok(false) => {
                 // Disconnected mid-wait, or the feed task is gone: don't sit out the
                 // timeout on a stream nobody is writing to.
-                rpc_metrics::record_hypersync_head_fallback(&network, "disconnected");
+                rpc_metrics::record_hypersync_head_fallback(network, "disconnected");
                 false
             }
             Err(_) => {
-                rpc_metrics::record_hypersync_head_fallback(&network, "timeout");
+                rpc_metrics::record_hypersync_head_fallback(network, "timeout");
                 let mut last = head.last_wait_warning.lock().unwrap_or_else(|e| e.into_inner());
                 let warn_now = last.is_none_or(|t| t.elapsed() >= HEAD_WAIT_WARN_INTERVAL);
                 if warn_now {
@@ -608,7 +611,7 @@ impl ChainProvider for HypersyncProvider {
             self.get_logs_via_hypersync(event_filter, addresses, from_block, to_block).await;
 
         rpc_metrics::record_rpc_request(
-            &self.rpc.chain.to_string(),
+            self.rpc.network_name(),
             "hypersync_getLogs",
             result.is_ok(),
             start.elapsed().as_secs_f64(),
@@ -628,7 +631,7 @@ impl ChainProvider for HypersyncProvider {
                 );
                 if self.head.is_some() {
                     rpc_metrics::record_hypersync_head_fallback(
-                        &self.rpc.chain.to_string(),
+                        self.rpc.network_name(),
                         "query_error",
                     );
                 }
