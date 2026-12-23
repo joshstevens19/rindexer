@@ -1399,7 +1399,7 @@ fn tuple_to_json_value(components: &[ABIInput], values: &[DynSolValue]) -> Value
             DynSolValue::Address(a) => Value::String(format!("{:?}", a)),
             DynSolValue::Bytes(b) => Value::String(format!("0x{}", hex::encode(b))),
             DynSolValue::FixedBytes(b, _) => Value::String(format!("0x{}", hex::encode(b))),
-            DynSolValue::Tuple(nested) => {
+            DynSolValue::Tuple(nested) | DynSolValue::CustomStruct { tuple: nested, .. } => {
                 // Handle nested tuples recursively
                 if let Some(nested_components) = &component.components {
                     tuple_to_json_value(nested_components, nested)
@@ -1924,12 +1924,15 @@ fn map_log_token_to_ethereum_wrapper(
                 }
             }
         }
-        DynSolValue::Tuple(tuple) => process_tuple(
+        // CustomStruct is what a tuple decodes to when the ABI has its `internalType`
+        DynSolValue::Tuple(tuple) | DynSolValue::CustomStruct { tuple, .. } => process_tuple(
             abi_input.components.as_ref().expect("Tuple should have a component ABI on"),
             tuple,
         ),
         _ => {
-            unimplemented!("CustomStruct and Function are not supported yet - please raise issue in github with ABI to recreate")
+            unimplemented!(
+                "Function is not supported yet - please raise issue in github with ABI to recreate"
+            )
         }
     }
 }
