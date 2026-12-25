@@ -77,19 +77,23 @@ impl Template {
     }
 
     fn format_value(&self, value: &str, decimals: u32) -> String {
+        let (sign, digits) = match value.strip_prefix('-') {
+            Some(digits) => ("-", digits),
+            None => ("", value),
+        };
         let (Ok(v), Some(divisor)) =
-            (U256::from_str(value), U256::from(10).checked_pow(U256::from(decimals)))
+            (U256::from_str(digits), U256::from(10).checked_pow(U256::from(decimals)))
         else {
             return value.to_string();
         };
         let integer_part = v / divisor;
         let fractional_part = v % divisor;
         if fractional_part.is_zero() {
-            return integer_part.to_string();
+            return format!("{sign}{integer_part}");
         }
         let fraction =
             format!("{:0>width$}", fractional_part.to_string(), width = decimals as usize);
-        format!("{integer_part}.{}", fraction.trim_end_matches('0'))
+        format!("{sign}{integer_part}.{}", fraction.trim_end_matches('0'))
     }
 }
 
@@ -115,6 +119,19 @@ mod tests {
 
         let data = json!({ "value": "123456789012345678901234" });
         assert_eq!(render("{{format_value(value, 18)}}", data), "123456.789012345678901234");
+    }
+
+    #[test]
+    fn format_value_handles_negative_amounts() {
+        // A Uniswap V3 `Swap` has one negative and one positive amount.
+        let data = json!({ "amount0": "-1500000000000000000", "amount1": "4200000000" });
+        assert_eq!(
+            render("{{format_value(amount0, 18)}} WETH, {{format_value(amount1, 6)}} USDC", data),
+            "-1.5 WETH, 4200 USDC"
+        );
+        assert_eq!(render("{{format_value(value, 6)}}", json!({ "value": "-42" })), "-0.000042");
+        assert_eq!(render("{{format_value(value, 6)}}", json!({ "value": "-2000000" })), "-2");
+        assert_eq!(render("{{format_value(value, 6)}}", json!({ "value": "-abc" })), "-abc");
     }
 
     #[test]
