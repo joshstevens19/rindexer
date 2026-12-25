@@ -594,8 +594,7 @@ fn contract_to_manifest(
         details,
         abi: StringOrArray::Single(format!(
             "./{}",
-            identity
-                .map_or_else(|| desired.abi_path.as_str(), |identity| identity.abi_path.as_str())
+            identity.map_or(desired.abi_path.as_str(), |identity| identity.abi_path.as_str())
         )),
         include_events: Some(
             desired
