@@ -367,6 +367,18 @@ pub fn generate_tables_for_indexer_sql(
     project_path: &Path,
     indexer: &Indexer,
     disable_event_tables: bool,
+) -> Result<Code, GenerateTablesForIndexerSqlError> {
+    generate_tables_for_indexer_sql_with_binary(project_path, indexer, disable_event_tables, false)
+}
+
+/// Variant of [`generate_tables_for_indexer_sql`] that also lets no-code Postgres
+/// storage create binary (`BYTEA`) columns when `binary_storage` is enabled. Kept
+/// as a separate function so the original signature stays stable for existing
+/// Rust callers.
+pub fn generate_tables_for_indexer_sql_with_binary(
+    project_path: &Path,
+    indexer: &Indexer,
+    disable_event_tables: bool,
     binary_storage: bool,
 ) -> Result<Code, GenerateTablesForIndexerSqlError> {
     let mut sql = "CREATE SCHEMA IF NOT EXISTS rindexer_internal;".to_string();
@@ -715,7 +727,7 @@ tables:
             native_transfers: NativeTransfers::default(),
         };
 
-        let sql = generate_tables_for_indexer_sql(&dir, &indexer, false, false).unwrap();
+        let sql = generate_tables_for_indexer_sql(&dir, &indexer, false).unwrap();
         let sql = sql.to_string();
 
         assert!(

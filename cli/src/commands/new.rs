@@ -268,18 +268,7 @@ pub fn handle_new_command(
         phantom: None,
         global: Global::default(),
         storage: Storage {
-            postgres: if postgres_enabled {
-                Some(PostgresDetails {
-                    enabled: true,
-                    relationships: None,
-                    indexes: None,
-                    drop_each_run: None,
-                    disable_create_tables: None,
-                    binary_storage: None,
-                })
-            } else {
-                None
-            },
+            postgres: if postgres_enabled { Some(PostgresDetails::new_enabled()) } else { None },
             clickhouse: if clickhouse_enabled {
                 Some(ClickhouseDetails {
                     enabled: true,

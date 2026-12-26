@@ -18,8 +18,21 @@ pub fn generate_columns_with_data_types(inputs: &[ABIInput]) -> Vec<String> {
 
 /// Column definitions for binary storage mode: binary-capable types (addresses
 /// and large `int`/`uint`) use `BYTEA` instead of their hex/char string columns.
+///
+/// Reuses the shared column-name generation (so column names and ordering match
+/// `generate_columns_with_data_types` exactly) and only swaps the type mapping,
+/// which keeps binary mode off the public `GenerateAbiPropertiesType` enum.
 pub fn generate_columns_with_data_types_binary(inputs: &[ABIInput]) -> Vec<String> {
-    generate_columns(inputs, &GenerateAbiPropertiesType::PostgresWithDataTypesBinary)
+    ABIInput::generate_abi_name_properties(
+        inputs,
+        &GenerateAbiPropertiesType::PostgresColumnsNamesOnly,
+        None,
+    )
+    .into_iter()
+    .map(|property| {
+        format!("\"{}\" {}", property.value, solidity_type_to_db_type_binary(&property.abi_type))
+    })
+    .collect()
 }
 
 fn generate_columns_names_only(inputs: &[ABIInput]) -> Vec<String> {
@@ -224,7 +237,20 @@ pub fn solidity_type_to_db_type_binary(abi_type: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{solidity_type_to_db_type, solidity_type_to_db_type_binary};
+    use super::{
+        generate_columns_with_data_types, generate_columns_with_data_types_binary,
+        solidity_type_to_db_type, solidity_type_to_db_type_binary,
+    };
+    use crate::abi::ABIInput;
+
+    fn input(name: &str, type_: &str) -> ABIInput {
+        ABIInput {
+            indexed: Some(false),
+            name: name.to_string(),
+            type_: type_.to_string(),
+            components: None,
+        }
+    }
 
     #[test]
     fn fixed_size_arrays_map_to_array_columns() {
@@ -264,5 +290,48 @@ mod tests {
         assert_eq!(solidity_type_to_db_type_binary("string"), "TEXT");
         assert_eq!(solidity_type_to_db_type_binary("uint8[3]"), "SMALLINT[]");
         assert_eq!(solidity_type_to_db_type_binary("tuple[]"), "JSONB");
+    }
+
+    #[test]
+    fn binary_columns_match_normal_columns_except_for_bytea_swap() {
+        // A representative mix of an event's inputs.
+        let inputs = vec![
+            input("sender", "address"),
+            input("amount", "uint256"),
+            input("fee", "uint24"),
+            input("flag", "bool"),
+            input("payload", "bytes32"),
+            input("holders", "address[]"),
+            input("note", "string"),
+        ];
+
+        // Normal mode keeps the hex/char string columns.
+        assert_eq!(
+            generate_columns_with_data_types(&inputs),
+            vec![
+                "\"sender\" CHAR(42)".to_string(),
+                "\"amount\" VARCHAR(78)".to_string(),
+                "\"fee\" INTEGER".to_string(),
+                "\"flag\" BOOLEAN".to_string(),
+                "\"payload\" BYTEA".to_string(),
+                "\"holders\" TEXT[]".to_string(),
+                "\"note\" TEXT".to_string(),
+            ]
+        );
+
+        // Binary mode only swaps the string-stored types (address, large int/uint,
+        // and their arrays) to BYTEA; column names/order are identical.
+        assert_eq!(
+            generate_columns_with_data_types_binary(&inputs),
+            vec![
+                "\"sender\" BYTEA".to_string(),
+                "\"amount\" BYTEA".to_string(),
+                "\"fee\" INTEGER".to_string(),
+                "\"flag\" BOOLEAN".to_string(),
+                "\"payload\" BYTEA".to_string(),
+                "\"holders\" BYTEA[]".to_string(),
+                "\"note\" TEXT".to_string(),
+            ]
+        );
     }
 }

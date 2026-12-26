@@ -286,6 +286,9 @@ pub enum ValidateManifestError {
 
     #[error("Cron field '{0}' referenced in cron operation for table '{1}' in contract '{2}' not found in table columns.")]
     CronFieldNotFound(String, String, String),
+
+    #[error("`storage.postgres.binary_storage` is only supported for no-code projects (`project_type: no-code`). Rust projects write event values through generated handlers that use the default string encoding, so binary `BYTEA` columns would fail on insert. Remove `binary_storage` or set it to false.")]
+    BinaryStorageNotSupportedForRustProjects,
 }
 
 fn validate_manifest(
@@ -293,6 +296,14 @@ fn validate_manifest(
     manifest: &Manifest,
 ) -> Result<(), ValidateManifestError> {
     super::features::validate(manifest).map_err(ValidateManifestError::MissingFeature)?;
+
+    // `binary_storage` only affects the no-code storage write path. Rust projects
+    // write through generated handlers (default string encoding), so binary BYTEA
+    // columns would be created but then fail on insert. Reject it up front.
+    if manifest.project_type == ProjectType::Rust && manifest.storage.postgres_binary_storage() {
+        return Err(ValidateManifestError::BinaryStorageNotSupportedForRustProjects);
+    }
+
     let mut seen = HashSet::new();
     let duplicates_contract_names: Vec<String> = manifest
         .contracts
@@ -1010,4 +1021,49 @@ pub fn write_manifest(data: &Manifest, file_path: &PathBuf) -> Result<(), WriteM
     let mut file = File::create(file_path).map_err(WriteManifestError::CouldNotCreateFile)?;
     file.write_all(yaml_string.as_bytes()).map_err(WriteManifestError::CouldNotWriteToFile)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod binary_storage_guard_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn manifest(project_type: &str, binary_storage: bool) -> Manifest {
+        serde_yaml::from_str(&format!(
+            "name: guard\n\
+             project_type: {project_type}\n\
+             networks: []\n\
+             storage:\n  \
+               postgres:\n    \
+                 enabled: true\n    \
+                 binary_storage: {binary_storage}\n\
+             contracts: []\n",
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn binary_storage_rejected_for_rust_projects() {
+        let err = validate_manifest(Path::new("."), &manifest("rust", true)).unwrap_err();
+        assert!(matches!(err, ValidateManifestError::BinaryStorageNotSupportedForRustProjects));
+    }
+
+    #[test]
+    fn binary_storage_allowed_for_no_code_projects() {
+        // no-code never trips the rust guard, whatever else validation does.
+        let result = validate_manifest(Path::new("."), &manifest("no-code", true));
+        assert!(!matches!(
+            result,
+            Err(ValidateManifestError::BinaryStorageNotSupportedForRustProjects)
+        ));
+    }
+
+    #[test]
+    fn rust_project_without_binary_storage_is_not_rejected_by_the_guard() {
+        let result = validate_manifest(Path::new("."), &manifest("rust", false));
+        assert!(!matches!(
+            result,
+            Err(ValidateManifestError::BinaryStorageNotSupportedForRustProjects)
+        ));
+    }
 }

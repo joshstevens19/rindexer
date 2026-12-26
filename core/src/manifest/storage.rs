@@ -74,6 +74,7 @@ pub struct PostgresIndexes {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[non_exhaustive]
 pub struct PostgresDetails {
     pub enabled: bool,
 
@@ -179,6 +180,22 @@ pub enum RelationshipsAndIndexersError {
     #[error("Could not prepare and drop indexes: {0}")]
     #[cfg(feature = "postgres")]
     FailedToPrepareAndDropIndexes(#[from] PrepareIndexesError),
+}
+
+impl PostgresDetails {
+    /// Build an enabled Postgres storage config with every optional field unset.
+    /// Provided so other crates can construct this `#[non_exhaustive]` struct
+    /// without a struct literal.
+    pub fn new_enabled() -> Self {
+        Self {
+            enabled: true,
+            drop_each_run: None,
+            relationships: None,
+            indexes: None,
+            disable_create_tables: None,
+            binary_storage: None,
+        }
+    }
 }
 
 impl Storage {

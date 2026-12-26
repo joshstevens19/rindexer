@@ -2227,6 +2227,28 @@ mod tests {
     }
 
     #[test]
+    fn i256_bytes_encodes_negative_values_as_twos_complement() {
+        use alloy::primitives::I256;
+
+        // -1 is all 0xFF bytes in 32-byte big-endian two's complement.
+        let mut buf = BytesMut::new();
+        EthereumSqlTypeWrapper::I256Bytes(I256::MINUS_ONE)
+            .to_sql(&PgType::BYTEA, &mut buf)
+            .unwrap();
+        assert_eq!(buf.as_ref(), [0xFFu8; 32].as_ref());
+
+        // +1 is 31 zero bytes followed by 0x01.
+        let mut buf = BytesMut::new();
+        EthereumSqlTypeWrapper::I256Bytes(I256::ONE).to_sql(&PgType::BYTEA, &mut buf).unwrap();
+        let mut expected = [0u8; 32];
+        expected[31] = 1;
+        assert_eq!(buf.as_ref(), expected.as_ref());
+
+        // Round-trips back to the original signed value.
+        assert_eq!(I256::from_be_bytes::<32>([0xFFu8; 32]), I256::MINUS_ONE);
+    }
+
+    #[test]
     fn map_log_params_binary_only_rewrites_when_enabled() {
         use alloy::primitives::Address;
 

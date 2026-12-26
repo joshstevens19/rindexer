@@ -1601,18 +1601,7 @@ fn chain_network_names(networks: &[Network]) -> BTreeMap<u64, String> {
 }
 
 fn default_postgres_storage() -> Storage {
-    Storage {
-        postgres: Some(PostgresDetails {
-            enabled: true,
-            relationships: None,
-            indexes: None,
-            drop_each_run: None,
-            disable_create_tables: None,
-            binary_storage: None,
-        }),
-        clickhouse: None,
-        csv: None,
-    }
+    Storage { postgres: Some(PostgresDetails::new_enabled()), clickhouse: None, csv: None }
 }
 
 fn write_project_support_files(
