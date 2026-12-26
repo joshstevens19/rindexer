@@ -116,6 +116,47 @@ storage:
     disable_create_tables: true // [!code focus]
 ```
 
+### binary_storage
+
+:::info
+This is only relevant for no-code projects. Rust projects already control column
+types directly via the generated `EthereumSqlTypeWrapper` types.
+:::
+
+By default no-code indexing stores addresses and large integers as hex strings
+(`CHAR`/`VARCHAR`), which is easy to read but space-heavy. Set `binary_storage: true`
+to persist those values as raw `BYTEA` instead, which roughly halves the on-disk size
+of those columns.
+
+When enabled, the affected columns are created as `BYTEA` (or `BYTEA[]`):
+
+- `address` (and `address[]`)
+- `int`/`uint` wide enough to otherwise be stored as a string (size `>= 136`, e.g.
+  `uint256`, `int256`), and their arrays
+
+Other columns are unchanged: small integers already use compact native numeric
+columns, `bytes`/`bytesN` are already stored as `BYTEA`, and `bool`/`string` keep
+their normal types.
+
+This field is optional and defaults to `false`. It only affects how new tables are
+created and how new rows are written, so enable it on a fresh database (or recreate
+the tables) rather than on tables that already hold hex-string data.
+
+```yaml [rindexer.yaml]
+name: rETHIndexer
+description: My first rindexer project
+repository: https://github.com/joshstevens19/rindexer
+project_type: no-code
+networks:
+- name: ethereum
+  chain_id: 1
+  rpc: https://mainnet.gateway.tenderly.co
+storage:
+  postgres:
+    enabled: true
+    binary_storage: true // [!code focus]
+```
+
 ### indexes
 
 When you end up having a database which has a lot of data querying that can become slow, indexes can help speed up the

@@ -3,7 +3,8 @@ use std::path::Path;
 use tracing::{debug, info};
 
 use crate::database::generate::{
-    drop_tables_for_indexer_sql, generate_tables_for_indexer_sql, GenerateTablesForIndexerSqlError,
+    drop_tables_for_indexer_sql, generate_tables_for_indexer_sql,
+    generate_tables_for_indexer_sql_with_binary, GenerateTablesForIndexerSqlError,
 };
 use crate::database::postgres::migrations::execute_migrations_for_indexer_sql;
 use crate::{
@@ -48,11 +49,17 @@ pub async fn setup_postgres(
         info!("Creating tables for {}", manifest.name);
     }
 
-    let sql = generate_tables_for_indexer_sql(
-        project_path,
-        &manifest.to_indexer(),
-        disable_event_tables,
-    )?;
+    let indexer = manifest.to_indexer();
+    let sql = if manifest.storage.postgres_binary_storage() {
+        generate_tables_for_indexer_sql_with_binary(
+            project_path,
+            &indexer,
+            disable_event_tables,
+            true,
+        )?
+    } else {
+        generate_tables_for_indexer_sql(project_path, &indexer, disable_event_tables)?
+    };
 
     debug!("{}", sql);
     if let Err(e) = client.batch_execute(sql.as_str()).await {
