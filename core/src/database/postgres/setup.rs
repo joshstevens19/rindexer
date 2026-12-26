@@ -52,6 +52,7 @@ pub async fn setup_postgres(
         project_path,
         &manifest.to_indexer(),
         disable_event_tables,
+        manifest.storage.postgres_binary_storage(),
     )?;
 
     debug!("{}", sql);

@@ -275,6 +275,7 @@ pub fn handle_new_command(
                     indexes: None,
                     drop_each_run: None,
                     disable_create_tables: None,
+                    binary_storage: None,
                 })
             } else {
                 None

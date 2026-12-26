@@ -15,7 +15,7 @@ use crate::database::sql_type_wrapper::{
     solidity_type_to_ethereum_sql_type_wrapper, EthereumSqlTypeWrapper,
 };
 use crate::{
-    database::postgres::generate::solidity_type_to_db_type,
+    database::postgres::generate::{solidity_type_to_db_type, solidity_type_to_db_type_binary},
     helpers::camel_to_snake,
     manifest::contract::{Contract, ParseAbiError},
 };
@@ -43,6 +43,9 @@ pub enum ParamTypeError {
 #[derive(PartialEq)]
 pub enum GenerateAbiPropertiesType {
     PostgresWithDataTypes,
+    /// Like `PostgresWithDataTypes` but binary-capable types use `BYTEA`
+    /// (no-code `storage.postgres.binary_storage`).
+    PostgresWithDataTypesBinary,
     PostgresColumnsNamesOnly,
     CsvHeaderNames,
     Object,
@@ -160,6 +163,16 @@ impl ABIInput {
                                 prefix.map_or_else(|| "".to_string(), |p| format!("{p}_")),
                                 camel_to_snake(&input.name),
                                 solidity_type_to_db_type(&input.type_)
+                            );
+
+                            vec![AbiProperty::new(value, &input.name, &input.type_, path.clone())]
+                        }
+                        GenerateAbiPropertiesType::PostgresWithDataTypesBinary => {
+                            let value = format!(
+                                "\"{}{}\" {}",
+                                prefix.map_or_else(|| "".to_string(), |p| format!("{p}_")),
+                                camel_to_snake(&input.name),
+                                solidity_type_to_db_type_binary(&input.type_)
                             );
 
                             vec![AbiProperty::new(value, &input.name, &input.type_, path.clone())]

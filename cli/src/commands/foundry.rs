@@ -1608,6 +1608,7 @@ fn default_postgres_storage() -> Storage {
             indexes: None,
             drop_each_run: None,
             disable_create_tables: None,
+            binary_storage: None,
         }),
         clickhouse: None,
         csv: None,

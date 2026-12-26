@@ -20,7 +20,7 @@ use crate::{
         generate::generate_event_table_full_name,
         postgres::generate::generate_column_names_only_with_base_properties,
         sql_type_wrapper::{
-            map_ethereum_wrapper_to_json, map_log_params_to_ethereum_wrapper,
+            map_ethereum_wrapper_to_json, map_log_params_to_ethereum_wrapper_binary,
             EthereumSqlTypeWrapper,
         },
     },
@@ -401,6 +401,10 @@ struct NoCodeCallbackParams {
     /// Whether to store raw events in the event table.
     /// False when event is only used for custom tables (not in include_events).
     store_raw_events: bool,
+    /// When true, binary-capable event values (addresses and large `int`/`uint`)
+    /// are persisted as raw `BYTEA` instead of hex strings, matching the `BYTEA`
+    /// columns created under `storage.postgres.binary_storage`. Postgres-only.
+    binary_storage: bool,
     /// RPC providers for view calls in custom tables (keyed by network name)
     providers: Arc<HashMap<String, Arc<dyn ChainProvider>>>,
     /// User-defined constants from the manifest (can be network-scoped)
@@ -509,6 +513,9 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
             let mut table_events_data: Vec<(Vec<LogParam>, String, TxMetadata)> = Vec::new();
 
             let inputs = &params.event_info.inputs;
+            // Copied out so the `move` closures below don't need to capture `params`
+            // (which `inputs` still borrows).
+            let binary_storage = params.binary_storage;
             let mut parse = log_parser(&params.event);
             let owned_results = match &results {
                 CallbackResult::Event(events) => events
@@ -530,7 +537,11 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
                         let log_index = result.tx_information.log_index;
 
                         let event_parameters: Vec<EthereumSqlTypeWrapper> =
-                            map_log_params_to_ethereum_wrapper(inputs, &log.params);
+                            map_log_params_to_ethereum_wrapper_binary(
+                                inputs,
+                                &log.params,
+                                binary_storage,
+                            );
 
                         let contract_address = EthereumSqlTypeWrapper::Address(address);
                         let end_global_parameters = vec![
@@ -589,9 +600,10 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
                                 let log_index = tx_information.log_index;
 
                                 let event_parameters: Vec<EthereumSqlTypeWrapper> =
-                                    map_log_params_to_ethereum_wrapper(
+                                    map_log_params_to_ethereum_wrapper_binary(
                                         &params.event_info.inputs,
                                         &log_params,
+                                        binary_storage,
                                     );
 
                                 let contract_address = EthereumSqlTypeWrapper::Address(address);
@@ -1514,6 +1526,7 @@ async fn process_contract(
                 chat_clients: Arc::new(chat_clients),
                 tables: Arc::clone(&tables_arc),
                 store_raw_events,
+                binary_storage: manifest.storage.postgres_binary_storage(),
                 providers: providers.clone(),
                 constants: Arc::new(manifest.constants.clone()),
                 multicall_addresses: multicall_addresses.clone(),
@@ -1650,6 +1663,7 @@ pub async fn process_trace_events(
             chat_clients: Arc::new(chat_clients),
             tables: nt_tables_arc.clone(),
             store_raw_events: true, // Native transfers always store raw events
+            binary_storage: manifest.storage.postgres_binary_storage(),
             providers,
             constants: Arc::new(manifest.constants.clone()),
             multicall_addresses,

@@ -88,6 +88,13 @@ pub struct PostgresDetails {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_create_tables: Option<bool>,
+
+    /// When enabled, no-code indexing stores values that would otherwise be
+    /// written as hex strings (addresses and large `int`/`uint` types) as raw
+    /// `BYTEA` instead, which roughly halves on-disk size for those columns.
+    /// Opt-in and Postgres-only. See issue #141.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_storage: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -200,6 +207,16 @@ impl Storage {
         }
 
         self.postgres.as_ref().is_some_and(|details| details.drop_each_run.unwrap_or_default())
+    }
+
+    /// Whether no-code Postgres storage should persist binary-capable values as
+    /// `BYTEA` instead of hex strings (opt-in via `storage.postgres.binary_storage`).
+    pub fn postgres_binary_storage(&self) -> bool {
+        if !self.postgres_enabled() {
+            return false;
+        }
+
+        self.postgres.as_ref().is_some_and(|details| details.binary_storage.unwrap_or_default())
     }
 
     pub fn clickhouse_enabled(&self) -> bool {

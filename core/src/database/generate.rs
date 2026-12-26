@@ -4,10 +4,10 @@ use crate::database::postgres::client::PostgresError;
 use crate::{
     abi::{EventInfo, ParamTypeError, ReadAbiError},
     database::postgres::generate::{
-        generate_columns_with_data_types, generate_derived_op_log_table_sql,
-        generate_internal_cron_table_name, generate_internal_event_table_name,
-        generate_reorg_block_hashes_table_sql, generate_table_op_claim_table_sql,
-        GenerateInternalFactoryEventTableNameParams,
+        generate_columns_with_data_types, generate_columns_with_data_types_binary,
+        generate_derived_op_log_table_sql, generate_internal_cron_table_name,
+        generate_internal_event_table_name, generate_reorg_block_hashes_table_sql,
+        generate_table_op_claim_table_sql, GenerateInternalFactoryEventTableNameParams,
     },
     helpers::{camel_to_snake, snake_to_camel},
     indexer::{
@@ -27,6 +27,7 @@ fn generate_event_table_sql_with_comments(
     contract_name: &str,
     schema_name: &str,
     apply_full_name_comment_for_events: Vec<String>,
+    binary_storage: bool,
 ) -> String {
     abi_inputs
         .iter()
@@ -35,6 +36,8 @@ fn generate_event_table_sql_with_comments(
             info!("Creating table if not exists: {}", table_name);
             let event_columns = if event_info.inputs.is_empty() {
                 "".to_string()
+            } else if binary_storage {
+                generate_columns_with_data_types_binary(&event_info.inputs).join(", ") + ","
             } else {
                 generate_columns_with_data_types(&event_info.inputs).join(", ") + ","
             };
@@ -364,6 +367,7 @@ pub fn generate_tables_for_indexer_sql(
     project_path: &Path,
     indexer: &Indexer,
     disable_event_tables: bool,
+    binary_storage: bool,
 ) -> Result<Code, GenerateTablesForIndexerSqlError> {
     let mut sql = "CREATE SCHEMA IF NOT EXISTS rindexer_internal;".to_string();
     sql.push_str(&generate_reorg_block_hashes_table_sql());
@@ -403,6 +407,7 @@ pub fn generate_tables_for_indexer_sql(
                     &contract.name,
                     &schema_name,
                     event_matching_name_on_other,
+                    binary_storage,
                 ));
             }
 
@@ -457,6 +462,7 @@ pub fn generate_tables_for_indexer_sql(
                 &contract_name,
                 &schema_name,
                 event_matching_name_on_other,
+                binary_storage,
             ));
         }
         sql.push_str(&generate_internal_event_table_sql(&event_names, &schema_name, networks));
@@ -709,7 +715,7 @@ tables:
             native_transfers: NativeTransfers::default(),
         };
 
-        let sql = generate_tables_for_indexer_sql(&dir, &indexer, false).unwrap();
+        let sql = generate_tables_for_indexer_sql(&dir, &indexer, false, false).unwrap();
         let sql = sql.to_string();
 
         assert!(

@@ -1372,6 +1372,51 @@ pub fn map_log_params_to_ethereum_wrapper(
     wrappers
 }
 
+/// Rewrites a wrapper to its raw-`BYTEA` equivalent for Postgres binary storage.
+///
+/// Only the variants whose default Postgres representation is a hex/char string
+/// (addresses and large `int`/`uint` types that otherwise land in `CHAR`/`VARCHAR`)
+/// have a byte sibling. Everything else — small integers stored in native numeric
+/// columns, `bytes`/`bytesN` already persisted as `BYTEA`, bools, strings, JSONB,
+/// … — is returned unchanged so it keeps its normal column type. This must stay in
+/// step with the binary branch of `solidity_type_to_db_type` so the written value
+/// and the column type always agree.
+pub fn map_ethereum_wrapper_to_byte(wrapper: EthereumSqlTypeWrapper) -> EthereumSqlTypeWrapper {
+    use EthereumSqlTypeWrapper as W;
+    match wrapper {
+        W::Address(v) => W::AddressBytes(v),
+        W::AddressNullable(v) => W::AddressBytesNullable(v),
+        W::VecAddress(v) => W::VecAddressBytes(v),
+        W::U256(v) | W::U256Numeric(v) => W::U256Bytes(v),
+        W::U256Nullable(v) => W::U256BytesNullable(v),
+        W::I256(v) | W::I256Numeric(v) => W::I256Bytes(v),
+        W::I256Nullable(v) => W::I256BytesNullable(v),
+        W::VecU256(v) | W::VecU256Numeric(v) => W::VecU256Bytes(v),
+        W::VecI256(v) | W::VecI256Numeric(v) => W::VecI256Bytes(v),
+        W::B256(v) => W::B256Bytes(v),
+        W::VecB256(v) => W::VecB256Bytes(v),
+        other => other,
+    }
+}
+
+/// Like [`map_log_params_to_ethereum_wrapper`], but when `binary_mode` is true each
+/// resulting value is rewritten to its raw-`BYTEA` form via
+/// [`map_ethereum_wrapper_to_byte`]. Used by no-code indexing when
+/// `storage.postgres.binary_storage` is enabled. Kept separate from the two-arg
+/// function above, which is public API consumed by generated projects.
+pub fn map_log_params_to_ethereum_wrapper_binary(
+    abi_inputs: &[ABIInput],
+    params: &[LogParam],
+    binary_mode: bool,
+) -> Vec<EthereumSqlTypeWrapper> {
+    let wrappers = map_log_params_to_ethereum_wrapper(abi_inputs, params);
+    if binary_mode {
+        wrappers.into_iter().map(map_ethereum_wrapper_to_byte).collect()
+    } else {
+        wrappers
+    }
+}
+
 fn process_tuple(abi_inputs: &[ABIInput], tokens: &[DynSolValue]) -> Vec<EthereumSqlTypeWrapper> {
     let mut wrappers = vec![];
 
@@ -2132,6 +2177,70 @@ mod tests {
             type_: type_.to_string(),
             components,
         }
+    }
+
+    #[test]
+    fn map_ethereum_wrapper_to_byte_rewrites_hex_string_types() {
+        use alloy::primitives::{Address, I256};
+
+        // Address and large int/uint gain their BYTEA sibling...
+        assert_eq!(
+            map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::Address(Address::ZERO)).raw_name(),
+            "AddressBytes"
+        );
+        assert_eq!(
+            map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::U256(U256::from(1))).raw_name(),
+            "U256Bytes"
+        );
+        assert_eq!(
+            map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::I256(I256::ZERO)).raw_name(),
+            "I256Bytes"
+        );
+        assert_eq!(
+            map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::VecAddress(vec![])).raw_name(),
+            "VecAddressBytes"
+        );
+        assert_eq!(
+            map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::VecU256(vec![])).raw_name(),
+            "VecU256Bytes"
+        );
+
+        // ...while compact / already-binary / non-binary types are untouched.
+        assert_eq!(map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::U32(1)).raw_name(), "U32");
+        assert_eq!(
+            map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::U128(1)).raw_name(),
+            "U128"
+        );
+        assert_eq!(
+            map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::Bool(true)).raw_name(),
+            "Bool"
+        );
+        assert_eq!(
+            map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::String("x".to_string()))
+                .raw_name(),
+            "String"
+        );
+        assert_eq!(
+            map_ethereum_wrapper_to_byte(EthereumSqlTypeWrapper::Bytes(Bytes::new())).raw_name(),
+            "Bytes"
+        );
+    }
+
+    #[test]
+    fn map_log_params_binary_only_rewrites_when_enabled() {
+        use alloy::primitives::Address;
+
+        let inputs = vec![make_abi_input("account", "address", None)];
+        let params =
+            vec![LogParam::new("account".to_string(), DynSolValue::Address(Address::ZERO))];
+
+        // binary_mode = false keeps the plain representation.
+        let plain = map_log_params_to_ethereum_wrapper_binary(&inputs, &params, false);
+        assert_eq!(plain[0].raw_name(), "Address");
+
+        // binary_mode = true rewrites it to the BYTEA representation.
+        let binary = map_log_params_to_ethereum_wrapper_binary(&inputs, &params, true);
+        assert_eq!(binary[0].raw_name(), "AddressBytes");
     }
 
     #[test]
