@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: stream and chat `conditions` that repeat the field name after `&&` or `||` now match, like the docs example `"value": ">=2000000000000000000 && value <=4000000000000000000"`. Before, such a condition never matched, so every event was filtered out of the stream or chat alert
 - fix: `format_value` in chat `template_inline` now formats negative amounts (`-1500000000000000000` with 18 decimals shows `-1.5`), such as `amount0` or `amount1` of a Uniswap V3 `Swap`. Before, it inserted the raw value
 
 ### Features
