@@ -4,7 +4,7 @@
 //! allowing operations to run on a time-based schedule instead of
 //! (or in addition to) event triggers.
 
-use super::tables::{TableRowData, TxMetadata};
+use super::tables::{uint_to_wrapper, TableRowData, TxMetadata};
 #[cfg(feature = "clickhouse")]
 use crate::database::clickhouse::client::ClickhouseClient;
 #[cfg(feature = "postgres")]
@@ -1711,15 +1711,10 @@ async fn extract_cron_value(
     if let Some(field_name) = value_ref.strip_prefix('$') {
         return match field_name {
             "rindexer_block_number" => {
-                Some(EthereumSqlTypeWrapper::U64BigInt(tx_metadata.block_number))
+                Some(uint_to_wrapper(U256::from(tx_metadata.block_number), column_type))
             }
             "rindexer_block_timestamp" | "rindexer_timestamp" => {
-                if let Some(ts) = tx_metadata.block_timestamp {
-                    if let Some(dt) = DateTime::from_timestamp(ts.to::<i64>(), 0) {
-                        return Some(EthereumSqlTypeWrapper::DateTime(dt.with_timezone(&Utc)));
-                    }
-                }
-                None
+                tx_metadata.block_timestamp.map(|ts| uint_to_wrapper(ts, column_type))
             }
             "rindexer_tx_hash" => {
                 Some(EthereumSqlTypeWrapper::StringChar(format!("{:?}", tx_metadata.tx_hash)))
@@ -1768,15 +1763,10 @@ fn extract_cron_value_sync(
     if let Some(field_name) = value_ref.strip_prefix('$') {
         return match field_name {
             "rindexer_block_number" => {
-                Some(EthereumSqlTypeWrapper::U64BigInt(tx_metadata.block_number))
+                Some(uint_to_wrapper(U256::from(tx_metadata.block_number), column_type))
             }
             "rindexer_block_timestamp" | "rindexer_timestamp" => {
-                if let Some(ts) = tx_metadata.block_timestamp {
-                    if let Some(dt) = DateTime::from_timestamp(ts.to::<i64>(), 0) {
-                        return Some(EthereumSqlTypeWrapper::DateTime(dt.with_timezone(&Utc)));
-                    }
-                }
-                None
+                tx_metadata.block_timestamp.map(|ts| uint_to_wrapper(ts, column_type))
             }
             "rindexer_tx_hash" => {
                 Some(EthereumSqlTypeWrapper::StringChar(format!("{:?}", tx_metadata.tx_hash)))
@@ -1801,6 +1791,48 @@ fn extract_cron_value_sync(
 /// Check if any tables in the manifest have cron triggers.
 pub fn manifest_has_cron_tables(manifest: &Manifest) -> bool {
     manifest.contracts.iter().filter_map(|c| c.tables.as_ref()).flatten().any(|t| t.has_cron())
+}
+
+#[cfg(test)]
+mod cron_value_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn built_in_numbers_have_the_type_of_their_column() {
+        let meta = TxMetadata {
+            block_number: 20_000_000,
+            block_timestamp: Some(U256::from(1700000000u64)),
+            tx_hash: B256::ZERO,
+            block_hash: B256::ZERO,
+            contract_address: Address::ZERO,
+            log_index: U256::ZERO,
+            tx_index: 0,
+        };
+
+        for field in ["$rindexer_block_number", "$rindexer_block_timestamp", "$rindexer_timestamp"]
+        {
+            for column_type in [ColumnType::Uint64, ColumnType::Uint256, ColumnType::Timestamp] {
+                let address = Address::ZERO;
+                let live =
+                    extract_cron_value(field, &meta, &address, &column_type, None, "ethereum")
+                        .await;
+                let historical = extract_cron_value_sync(field, &meta, &address, &column_type);
+
+                for value in [live, historical] {
+                    let matches_column = match column_type {
+                        ColumnType::Uint64 => {
+                            matches!(value, Some(EthereumSqlTypeWrapper::U64BigInt(_)))
+                        }
+                        ColumnType::Uint256 => {
+                            matches!(value, Some(EthereumSqlTypeWrapper::U256Numeric(_)))
+                        }
+                        _ => matches!(value, Some(EthereumSqlTypeWrapper::DateTime(_))),
+                    };
+                    assert!(matches_column, "{field} in a {column_type:?} column: {value:?}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

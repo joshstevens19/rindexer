@@ -2723,11 +2723,7 @@ async fn extract_value_from_event_async(
             map.insert("rindexer_log_index".to_string(), json!(tx_metadata.log_index.to::<u64>()));
         }
         return match evaluate_arithmetic(&resolved_expr, &json_data) {
-            Ok(ComputedValue::U256(val)) => match column_type {
-                ColumnType::Uint64 => Some(EthereumSqlTypeWrapper::U64BigInt(val.to::<u64>())),
-                ColumnType::Uint128 => Some(EthereumSqlTypeWrapper::U256Numeric(val)),
-                _ => Some(EthereumSqlTypeWrapper::U256Numeric(val)),
-            },
+            Ok(ComputedValue::U256(val)) => Some(uint_to_wrapper(val, column_type)),
             Ok(ComputedValue::String(s)) => Some(EthereumSqlTypeWrapper::String(s)),
             Err(e) => {
                 debug!(
@@ -2754,15 +2750,7 @@ async fn extract_value_from_event_async(
     // fetched it via eth_getBlockByNumber if any table references this field.
     if after_constants == "$rindexer_block_timestamp" && tx_metadata.block_timestamp.is_none() {
         if let Some(epoch) = get_cached_block_timestamp(network, tx_metadata.block_number).await {
-            return Some(match column_type {
-                ColumnType::Uint256 | ColumnType::Uint128 | ColumnType::Uint64 => {
-                    EthereumSqlTypeWrapper::U256Numeric(U256::from(epoch))
-                }
-                ColumnType::Timestamp => DateTime::from_timestamp(epoch as i64, 0)
-                    .map(|dt| EthereumSqlTypeWrapper::DateTime(dt.with_timezone(&Utc)))
-                    .unwrap_or_else(|| EthereumSqlTypeWrapper::U256Numeric(U256::from(epoch))),
-                _ => EthereumSqlTypeWrapper::U256Numeric(U256::from(epoch)),
-            });
+            return Some(uint_to_wrapper(U256::from(epoch), column_type));
         }
         warn!(
             "block_timestamp unavailable for block {} on {} — RPC may not include \
@@ -2997,14 +2985,7 @@ fn extract_value_from_event(
             }
         }
         return match evaluate_arithmetic(value_ref, &json_data) {
-            Ok(ComputedValue::U256(val)) => {
-                // Convert based on column type
-                match column_type {
-                    ColumnType::Uint64 => Some(EthereumSqlTypeWrapper::U64BigInt(val.to::<u64>())),
-                    ColumnType::Uint128 => Some(EthereumSqlTypeWrapper::U256Numeric(val)),
-                    _ => Some(EthereumSqlTypeWrapper::U256Numeric(val)),
-                }
-            }
+            Ok(ComputedValue::U256(val)) => Some(uint_to_wrapper(val, column_type)),
             Ok(ComputedValue::String(s)) => Some(EthereumSqlTypeWrapper::String(s)),
             Err(e) => {
                 warn!("Arithmetic expression evaluation failed: {}. Expression: '{}'. Row will be skipped.", e, value_ref);
@@ -3023,30 +3004,10 @@ fn extract_value_from_event(
         // Check for built-in transaction metadata fields first (all prefixed with rindexer_)
         match field_name {
             "rindexer_block_number" => {
-                // Use U64BigInt for proper BIGINT binary serialization
-                return Some(EthereumSqlTypeWrapper::U64BigInt(tx_metadata.block_number));
+                return Some(uint_to_wrapper(U256::from(tx_metadata.block_number), column_type));
             }
             "rindexer_block_timestamp" => {
-                return tx_metadata.block_timestamp.map(|ts| {
-                    match column_type {
-                        ColumnType::Uint256 | ColumnType::Uint128 | ColumnType::Uint64 => {
-                            // NUMERIC/BIGINT column — store as epoch integer
-                            EthereumSqlTypeWrapper::U256Numeric(U256::from(ts.to::<u64>()))
-                        }
-                        ColumnType::Timestamp => {
-                            // TIMESTAMPTZ column — store as DateTime
-                            DateTime::from_timestamp(ts.to::<i64>(), 0)
-                                .map(|dt| EthereumSqlTypeWrapper::DateTime(dt.with_timezone(&Utc)))
-                                .unwrap_or_else(|| {
-                                    EthereumSqlTypeWrapper::U256Numeric(U256::from(ts.to::<u64>()))
-                                })
-                        }
-                        _ => {
-                            // Default to NUMERIC for safety
-                            EthereumSqlTypeWrapper::U256Numeric(U256::from(ts.to::<u64>()))
-                        }
-                    }
-                });
+                return tx_metadata.block_timestamp.map(|ts| uint_to_wrapper(ts, column_type));
             }
             "rindexer_tx_hash" => {
                 // Store as hex string in CHAR(66) column
@@ -3066,22 +3027,10 @@ fn extract_value_from_event(
                 return Some(EthereumSqlTypeWrapper::Address(tx_metadata.contract_address));
             }
             "rindexer_log_index" => {
-                return Some(match column_type {
-                    ColumnType::Uint256 | ColumnType::Uint128 => {
-                        EthereumSqlTypeWrapper::U256Numeric(tx_metadata.log_index)
-                    }
-                    ColumnType::Uint64 => {
-                        EthereumSqlTypeWrapper::U64BigInt(tx_metadata.log_index.to::<u64>())
-                    }
-                    ColumnType::String => {
-                        EthereumSqlTypeWrapper::String(tx_metadata.log_index.to_string())
-                    }
-                    _ => EthereumSqlTypeWrapper::U256Numeric(tx_metadata.log_index),
-                });
+                return Some(uint_to_wrapper(tx_metadata.log_index, column_type));
             }
             "rindexer_tx_index" => {
-                // Use U64BigInt for proper BIGINT binary serialization
-                return Some(EthereumSqlTypeWrapper::U64BigInt(tx_metadata.tx_index));
+                return Some(uint_to_wrapper(U256::from(tx_metadata.tx_index), column_type));
             }
             _ => {}
         }
@@ -3163,6 +3112,12 @@ fn array_to_wrapper(items: &[DynSolValue], inner_type: &ColumnType) -> EthereumS
             elements.iter().map(|item| format!("{item:?}")).collect(),
         ),
     }
+}
+
+/// Converts a number that is not an event param (a `$rindexer_*` field or an arithmetic result)
+/// to the wrapper of its column type, as Postgres reads the binary value of a parameter as that type.
+pub(super) fn uint_to_wrapper(value: U256, column_type: &ColumnType) -> EthereumSqlTypeWrapper {
+    dyn_sol_value_to_wrapper(&DynSolValue::Uint(value, 256), column_type)
 }
 
 /// Converts a DynSolValue to the appropriate EthereumSqlTypeWrapper.
@@ -5716,6 +5671,50 @@ mod tests {
                 assert_eq!(dt.timestamp(), 1700000000);
             }
             other => panic!("Expected DateTime, got: {:?}", other),
+        }
+    }
+
+    /// Postgres reads a parameter as the type of its column, so another type fails or stores
+    /// another number.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn test_computed_numbers_have_the_type_of_their_column() {
+        let params =
+            vec![LogParam::new("value".to_string(), DynSolValue::Uint(U256::from(1u64), 256))];
+        let meta = TxMetadata {
+            block_number: 20_000_000,
+            block_timestamp: Some(U256::from(1700000000u64)),
+            tx_hash: B256::ZERO,
+            block_hash: B256::ZERO,
+            contract_address: Address::ZERO,
+            log_index: U256::from(3u64),
+            tx_index: 5,
+        };
+
+        for value in [
+            "$rindexer_block_number",
+            "$rindexer_block_timestamp",
+            "$rindexer_log_index",
+            "$rindexer_tx_index",
+            "$rindexer_block_timestamp + $value",
+        ] {
+            for column_type in [
+                ColumnType::Uint32,
+                ColumnType::Uint64,
+                ColumnType::Int64,
+                ColumnType::Uint256,
+                ColumnType::Int256,
+                ColumnType::String,
+                ColumnType::Timestamp,
+            ] {
+                let wrapper =
+                    extract_value_from_event(value, &params, &meta, &column_type).unwrap();
+                assert_eq!(
+                    wrapper.to_type(),
+                    column_type_to_batch_sql_type(&column_type).to_pg_type(),
+                    "{value} in a {column_type:?} column"
+                );
+            }
         }
     }
 
