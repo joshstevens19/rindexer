@@ -1688,6 +1688,8 @@ fn map_log_token_to_ethereum_wrapper(
                             for token in tokens {
                                 if let DynSolValue::FixedBytes(bytes, _) = token {
                                     vec.push(Bytes::from(*bytes));
+                                } else if let DynSolValue::Bytes(bytes) = token {
+                                    vec.push(Bytes::from(bytes.clone()));
                                 }
                             }
 
@@ -2383,6 +2385,23 @@ mod tests {
                 assert_eq!(value, &format!("0x{}", "d6".repeat(32)));
             }
             other => panic!("Expected String wrapper, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_bytes_array_keeps_every_element() {
+        let abi_input = make_abi_input("calldatas", "bytes[]", None);
+        let token =
+            DynSolValue::Array(vec![DynSolValue::Bytes(vec![1, 2]), DynSolValue::Bytes(vec![])]);
+
+        let result = map_log_token_to_ethereum_wrapper(&abi_input, &token);
+
+        assert_eq!(result.len(), 1);
+        match &result[0] {
+            EthereumSqlTypeWrapper::VecBytes(values) => {
+                assert_eq!(values, &[Bytes::from(vec![1, 2]), Bytes::new()]);
+            }
+            other => panic!("Expected VecBytes wrapper, got {:?}", other),
         }
     }
 
