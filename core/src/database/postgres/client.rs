@@ -507,8 +507,14 @@ impl PostgresClient {
         // (see https://www.postgresql.org/docs/current/limits.html#LIMITS-TABLE)
         // If we exceed this limit, force use of COPY method
         if postgres_bulk_data.len() > 100 || total_params > 65535 {
-            let column_types: Vec<PgType> =
-                postgres_bulk_data[0].iter().map(|param| param.to_type()).collect();
+            let column_types = match copy_column_types(&postgres_bulk_data[0]) {
+                Some(column_types) => column_types,
+                None => {
+                    let insert = build_multi_row_insert_sql(table_name, columns, 1);
+                    let statement = self.prepare(&insert, &[]).await.map_err(|e| e.to_string())?;
+                    statement.params().to_vec()
+                }
+            };
 
             self.bulk_insert_via_copy(table_name, columns, &column_types, postgres_bulk_data)
                 .await
@@ -926,6 +932,20 @@ pub(crate) fn build_multi_row_insert_sql(
     query
 }
 
+/// Column types for a binary COPY, from the values of the first row. `None` if a value alone does
+/// not tell its column type: 64-bit integers are NUMERIC in event tables and can be BIGINT in
+/// others. Postgres does not report the column types of a COPY, so the caller has to ask for them.
+fn copy_column_types(row: &[EthereumSqlTypeWrapper]) -> Option<Vec<PgType>> {
+    row.iter()
+        .map(|value| match value {
+            EthereumSqlTypeWrapper::I64(_)
+            | EthereumSqlTypeWrapper::VecI64(_)
+            | EthereumSqlTypeWrapper::VecU64(_) => None,
+            value => Some(value.to_type()),
+        })
+        .collect()
+}
+
 /// Streams rows into a binary COPY sink.
 ///
 /// `finish()` must run even after a failed write, otherwise the COPY never
@@ -983,10 +1003,15 @@ async fn insert_bulk_in(
     let total_params = postgres_bulk_data.len() * columns.len();
 
     if postgres_bulk_data.len() > 100 || total_params > 65535 {
-        let column_types: Vec<PgType> = postgres_bulk_data
-            .first()
-            .map(|row| row.iter().map(|param| param.to_type()).collect())
-            .unwrap_or_default();
+        let column_types = match copy_column_types(&postgres_bulk_data[0]) {
+            Some(column_types) => column_types,
+            None => {
+                let insert = build_multi_row_insert_sql(table_name, columns, 1);
+                let statement =
+                    transaction.prepare(&insert).await.map_err(|e| pg_error_to_string(&e))?;
+                statement.params().to_vec()
+            }
+        };
         copy_in_via_transaction(transaction, table_name, columns, &column_types, postgres_bulk_data)
             .await
             .map_err(|e| e.to_string())

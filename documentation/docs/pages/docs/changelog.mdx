@@ -8,6 +8,8 @@
 - fix: no-code projects now keep the elements of `bytes[]` event params, such as `calldatas` in the OpenZeppelin Governor `ProposalCreated`. Before, every element was dropped: Postgres stored `NULL`, ClickHouse and streams got an empty array. Rows already stored are not repaired
 - fix: stream and chat `conditions` that repeat the field name after `&&` or `||` now match, like the docs example `"value": ">=2000000000000000000 && value <=4000000000000000000"`. Before, such a condition never matched, so every event was filtered out of the stream or chat alert
 - fix: `format_value` in chat `template_inline` now formats negative amounts (`-1500000000000000000` with 18 decimals shows `-1.5`), such as `amount0` or `amount1` of a Uniswap V3 `Swap`. Before, it inserted the raw value
+- fix: Postgres now stores `int40` to `int64` event params and arrays of them correctly, such as `price` in Pyth's `PriceFeedUpdate`. Before, `5` was stored as `0.00000`, `65536` failed with `invalid sign in external "numeric" value`, and a negative value stopped a no-code project. Rows already stored are not repaired
+- fix: `uint40[]` to `uint64[]` event params no longer fail in Postgres batches of more than 100 events, as they did in 1.2.3
 
 ### Features
 -------------------------------------------------
