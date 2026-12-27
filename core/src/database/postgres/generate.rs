@@ -16,6 +16,25 @@ pub fn generate_columns_with_data_types(inputs: &[ABIInput]) -> Vec<String> {
     generate_columns(inputs, &GenerateAbiPropertiesType::PostgresWithDataTypes)
 }
 
+/// Column definitions for binary storage mode: binary-capable types (addresses
+/// and large `int`/`uint`) use `BYTEA` instead of their hex/char string columns.
+///
+/// Reuses the shared column-name generation (so column names and ordering match
+/// `generate_columns_with_data_types` exactly) and only swaps the type mapping,
+/// which keeps binary mode off the public `GenerateAbiPropertiesType` enum.
+pub fn generate_columns_with_data_types_binary(inputs: &[ABIInput]) -> Vec<String> {
+    ABIInput::generate_abi_name_properties(
+        inputs,
+        &GenerateAbiPropertiesType::PostgresColumnsNamesOnly,
+        None,
+    )
+    .into_iter()
+    .map(|property| {
+        format!("\"{}\" {}", property.value, solidity_type_to_db_type_binary(&property.abi_type))
+    })
+    .collect()
+}
+
 fn generate_columns_names_only(inputs: &[ABIInput]) -> Vec<String> {
     generate_columns(inputs, &GenerateAbiPropertiesType::PostgresColumnsNamesOnly)
 }
@@ -177,9 +196,61 @@ pub fn solidity_type_to_db_type(abi_type: &str) -> String {
     }
 }
 
+/// Whether binary storage persists this Solidity type as raw `BYTEA` rather than a
+/// hex/char string. Must stay in step with `map_ethereum_wrapper_to_byte`, which
+/// rewrites the matching values. Only types otherwise stored as strings qualify:
+/// `address` (`CHAR(42)`) and `int`/`uint` wide enough to land in `VARCHAR(78)`
+/// (size >= 136). `bytes`/`bytesN` are already `BYTEA`; smaller integers keep their
+/// native numeric columns.
+fn solidity_type_is_binary_storable(base_type: &str) -> bool {
+    match base_type {
+        "address" => true,
+        t if t.starts_with("int") || t.starts_with("uint") => {
+            let (_, size) = parse_solidity_integer_type(t);
+            size >= 136
+        }
+        _ => false,
+    }
+}
+
+/// Binary-storage variant of [`solidity_type_to_db_type`]. Binary-capable types map
+/// to `BYTEA` (or `BYTEA[]`); every other type keeps the normal mapping.
+pub fn solidity_type_to_db_type_binary(abi_type: &str) -> String {
+    // tuple arrays stay JSONB; non-binary types defer to the normal mapping.
+    if abi_type.starts_with("tuple[") {
+        return "JSONB".to_string();
+    }
+
+    let (base_type, is_array) =
+        abi_type.split_once('[').map_or((abi_type, false), |(base, _)| (base, true));
+
+    if !solidity_type_is_binary_storable(base_type) {
+        return solidity_type_to_db_type(abi_type);
+    }
+
+    if is_array {
+        "BYTEA[]".to_string()
+    } else {
+        "BYTEA".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::solidity_type_to_db_type;
+    use super::{
+        generate_columns_with_data_types, generate_columns_with_data_types_binary,
+        solidity_type_to_db_type, solidity_type_to_db_type_binary,
+    };
+    use crate::abi::ABIInput;
+
+    fn input(name: &str, type_: &str) -> ABIInput {
+        ABIInput {
+            indexed: Some(false),
+            name: name.to_string(),
+            type_: type_.to_string(),
+            components: None,
+        }
+    }
 
     #[test]
     fn fixed_size_arrays_map_to_array_columns() {
@@ -190,5 +261,77 @@ mod tests {
         assert_eq!(solidity_type_to_db_type("bool[4]"), "BOOLEAN[]");
         assert_eq!(solidity_type_to_db_type("uint256[]"), "VARCHAR(78)[]");
         assert_eq!(solidity_type_to_db_type("uint256"), "VARCHAR(78)");
+    }
+
+    #[test]
+    fn binary_mode_maps_hex_string_types_to_bytea() {
+        // Types normally stored as hex/char strings become BYTEA.
+        assert_eq!(solidity_type_to_db_type_binary("address"), "BYTEA");
+        assert_eq!(solidity_type_to_db_type_binary("uint256"), "BYTEA");
+        assert_eq!(solidity_type_to_db_type_binary("int256"), "BYTEA");
+        assert_eq!(solidity_type_to_db_type_binary("uint136"), "BYTEA");
+        // bytesN are already BYTEA.
+        assert_eq!(solidity_type_to_db_type_binary("bytes32"), "BYTEA");
+        assert_eq!(solidity_type_to_db_type_binary("bytes"), "BYTEA");
+        // Arrays of binary-capable types become BYTEA[].
+        assert_eq!(solidity_type_to_db_type_binary("address[]"), "BYTEA[]");
+        assert_eq!(solidity_type_to_db_type_binary("uint256[2]"), "BYTEA[]");
+    }
+
+    #[test]
+    fn binary_mode_leaves_non_string_types_unchanged() {
+        // Small ints already use compact native numeric columns; bools/strings keep
+        // their normal mapping, so binary mode must not touch them.
+        assert_eq!(solidity_type_to_db_type_binary("uint8"), "SMALLINT");
+        assert_eq!(solidity_type_to_db_type_binary("uint16"), "SMALLINT");
+        assert_eq!(solidity_type_to_db_type_binary("uint32"), "INTEGER");
+        assert_eq!(solidity_type_to_db_type_binary("uint128"), "NUMERIC");
+        assert_eq!(solidity_type_to_db_type_binary("bool"), "BOOLEAN");
+        assert_eq!(solidity_type_to_db_type_binary("string"), "TEXT");
+        assert_eq!(solidity_type_to_db_type_binary("uint8[3]"), "SMALLINT[]");
+        assert_eq!(solidity_type_to_db_type_binary("tuple[]"), "JSONB");
+    }
+
+    #[test]
+    fn binary_columns_match_normal_columns_except_for_bytea_swap() {
+        // A representative mix of an event's inputs.
+        let inputs = vec![
+            input("sender", "address"),
+            input("amount", "uint256"),
+            input("fee", "uint24"),
+            input("flag", "bool"),
+            input("payload", "bytes32"),
+            input("holders", "address[]"),
+            input("note", "string"),
+        ];
+
+        // Normal mode keeps the hex/char string columns.
+        assert_eq!(
+            generate_columns_with_data_types(&inputs),
+            vec![
+                "\"sender\" CHAR(42)".to_string(),
+                "\"amount\" VARCHAR(78)".to_string(),
+                "\"fee\" INTEGER".to_string(),
+                "\"flag\" BOOLEAN".to_string(),
+                "\"payload\" BYTEA".to_string(),
+                "\"holders\" TEXT[]".to_string(),
+                "\"note\" TEXT".to_string(),
+            ]
+        );
+
+        // Binary mode only swaps the string-stored types (address, large int/uint,
+        // and their arrays) to BYTEA; column names/order are identical.
+        assert_eq!(
+            generate_columns_with_data_types_binary(&inputs),
+            vec![
+                "\"sender\" BYTEA".to_string(),
+                "\"amount\" BYTEA".to_string(),
+                "\"fee\" INTEGER".to_string(),
+                "\"flag\" BOOLEAN".to_string(),
+                "\"payload\" BYTEA".to_string(),
+                "\"holders\" BYTEA[]".to_string(),
+                "\"note\" TEXT".to_string(),
+            ]
+        );
     }
 }
