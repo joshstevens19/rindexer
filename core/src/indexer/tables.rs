@@ -3202,6 +3202,13 @@ fn dyn_sol_value_to_wrapper(
                 EthereumSqlTypeWrapper::Bytes(Bytes::copy_from_slice(bytes.as_slice()))
             }
         }
+        // `bytes` and `bytes1` to `bytes31`, a short `bytesN` keeps only its N bytes
+        (DynSolValue::Bytes(bytes), ColumnType::Bytes | ColumnType::Bytes32) => {
+            EthereumSqlTypeWrapper::Bytes(Bytes::copy_from_slice(bytes))
+        }
+        (DynSolValue::FixedBytes(word, size), ColumnType::Bytes) => {
+            EthereumSqlTypeWrapper::Bytes(Bytes::copy_from_slice(&word[..*size]))
+        }
         (DynSolValue::Uint(val, _), ColumnType::Timestamp) => {
             // Convert Unix timestamp uint256 to DateTime
             if let Some(dt) = DateTime::from_timestamp(val.to::<i64>(), 0) {
@@ -6156,6 +6163,19 @@ mod tests {
                 .to_clickhouse_value(),
             "['0xdeadbeef']"
         );
+    }
+
+    #[test]
+    fn test_bytes_to_wrapper() {
+        let mut word = B256::ZERO;
+        word[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let selector =
+            dyn_sol_value_to_wrapper(&DynSolValue::FixedBytes(word, 4), &ColumnType::Bytes);
+        assert_eq!(selector.to_clickhouse_value(), "'0xdeadbeef'");
+
+        let data =
+            dyn_sol_value_to_wrapper(&DynSolValue::Bytes(vec![0xca, 0xfe]), &ColumnType::Bytes);
+        assert_eq!(data.to_clickhouse_value(), "'0xcafe'");
     }
 
     #[test]
