@@ -830,6 +830,10 @@ impl ToSql for EthereumSqlTypeWrapper {
                 }
                 Decimal::to_sql(&Decimal::from(*value), ty, out)
             }
+            // `int40` to `int64` event columns are NUMERIC, see `solidity_type_to_db_type`
+            EthereumSqlTypeWrapper::I64(value) if *ty == PgType::NUMERIC => {
+                Decimal::to_sql(&Decimal::from(*value), ty, out)
+            }
             EthereumSqlTypeWrapper::I64(value) => value.to_sql(ty, out),
             // `uint64[]` custom table columns are BIGINT[], see `ColumnType::to_postgres_type`
             EthereumSqlTypeWrapper::VecU64(values)
@@ -838,6 +842,9 @@ impl ToSql for EthereumSqlTypeWrapper {
                 values.iter().map(|&value| value as i64).collect::<Vec<_>>().to_sql(ty, out)
             }
             EthereumSqlTypeWrapper::VecU64(values) => Self::serialize_vec_decimal(values, ty, out),
+            EthereumSqlTypeWrapper::VecI64(values) if *ty == PgType::NUMERIC_ARRAY => {
+                Self::serialize_vec_decimal(values, ty, out)
+            }
             EthereumSqlTypeWrapper::VecI64(values) => {
                 if values.is_empty() {
                     Ok(IsNull::Yes)
@@ -1508,7 +1515,7 @@ fn convert_int(value: &I256, target_type: &EthereumSqlTypeWrapper) -> EthereumSq
             EthereumSqlTypeWrapper::U64(value.as_u64())
         }
         EthereumSqlTypeWrapper::I64(_) | EthereumSqlTypeWrapper::VecI64(_) => {
-            EthereumSqlTypeWrapper::I64(value.as_u64() as i64)
+            EthereumSqlTypeWrapper::I64(value.low_u64() as i64)
         }
         EthereumSqlTypeWrapper::U32(_) | EthereumSqlTypeWrapper::VecU32(_) => {
             EthereumSqlTypeWrapper::U32(value.low_u32())
@@ -2148,6 +2155,24 @@ mod tests {
             solidity_type_to_ethereum_sql_type_wrapper("bool[3]"),
             Some(EthereumSqlTypeWrapper::VecBool(_))
         ));
+    }
+
+    #[test]
+    fn negative_int64_keeps_its_value() {
+        let token = DynSolValue::Int(I256::try_from(-5).unwrap(), 64);
+
+        let value =
+            map_log_token_to_ethereum_wrapper(&make_abi_input("price", "int64", None), &token);
+        assert!(matches!(value[..], [EthereumSqlTypeWrapper::I64(-5)]), "{value:?}");
+
+        let values = map_log_token_to_ethereum_wrapper(
+            &make_abi_input("prices", "int64[]", None),
+            &DynSolValue::Array(vec![token]),
+        );
+        assert!(
+            matches!(&values[..], [EthereumSqlTypeWrapper::VecI64(v)] if *v == [-5]),
+            "{values:?}"
+        );
     }
 
     #[test]
