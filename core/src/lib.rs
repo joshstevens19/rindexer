@@ -79,7 +79,8 @@ pub use events::{RindexerEvent, RindexerEventStream};
 pub use async_trait::async_trait;
 pub use colored::Colorize as RindexerColorize;
 pub use database::sql_type_wrapper::{
-    map_ethereum_wrapper_to_json, map_log_params_to_ethereum_wrapper, EthereumSqlTypeWrapper,
+    map_ethereum_wrapper_to_byte, map_ethereum_wrapper_to_json, map_log_params_to_ethereum_wrapper,
+    map_log_params_to_ethereum_wrapper_binary, EthereumSqlTypeWrapper,
 };
 pub use futures::FutureExt;
 pub use indexer::no_code::resolve_table_column_types;
