@@ -80,7 +80,14 @@ fn get_nested_value(data: &Value, path: &str) -> Option<Value> {
 ///
 /// # Returns
 /// * `bool` - Returns `true` if the value satisfies the condition, `false` otherwise.
+#[cfg(test)]
 fn evaluate_condition(value: &Value, condition: &str) -> bool {
+    evaluate_condition_for_field("", value, condition)
+}
+
+/// Same as `evaluate_condition`, for the value of `field`. A clause may repeat the field name
+/// before its operator, as in the docs' `"value": ">=2000000000000000000 && value <=4000000000000000000"`.
+fn evaluate_condition_for_field(field: &str, value: &Value, condition: &str) -> bool {
     tracing::debug!(?value, ?condition, "Evaluating legacy condition");
 
     // Fast path for simple equality checks where no complex operators are present.
@@ -108,11 +115,11 @@ fn evaluate_condition(value: &Value, condition: &str) -> bool {
     let mut clause_start = 0;
     for caps in LOGICAL_OPERATOR_RE.captures_iter(condition) {
         let op_match = caps.get(0).expect("whole match");
-        let clause = legacy_clause_with_operator(&condition[clause_start..op_match.start()]);
+        let clause = legacy_clause_with_operator(&condition[clause_start..op_match.start()], field);
         final_expr.push_str(&format!("_placeholder_ {clause} {} ", &caps[1]));
         clause_start = op_match.end();
     }
-    let clause = legacy_clause_with_operator(&condition[clause_start..]);
+    let clause = legacy_clause_with_operator(&condition[clause_start..], field);
     final_expr.push_str(&format!("_placeholder_ {clause}"));
     let context = json!({ "_placeholder_": value });
 
@@ -124,8 +131,15 @@ fn evaluate_condition(value: &Value, condition: &str) -> bool {
 }
 
 /// Makes a legacy clause start with a comparison operator, treating a bare value or `=` as `==`.
-fn legacy_clause_with_operator(clause: &str) -> String {
+/// A leading `field` name followed by an operator (`value <=4`) is dropped.
+fn legacy_clause_with_operator(clause: &str, field: &str) -> String {
     let clause = clause.trim();
+    let clause = match clause.strip_prefix(field) {
+        Some(rest) if !field.is_empty() && rest.trim_start().starts_with(['>', '<', '=', '!']) => {
+            rest.trim_start()
+        }
+        _ => clause,
+    };
     if [">=", "<=", "==", "!=", ">", "<"].iter().any(|op| clause.starts_with(op)) {
         clause.to_string()
     } else if let Some(value) = clause.strip_prefix('=') {
@@ -156,7 +170,7 @@ pub fn filter_event_data_by_conditions(
     for condition in conditions {
         for (key, value) in condition {
             if let Some(event_value) = get_nested_value(event_data, key) {
-                if !evaluate_condition(&event_value, value.as_str().unwrap_or("")) {
+                if !evaluate_condition_for_field(key, &event_value, value.as_str().unwrap_or("")) {
                     tracing::debug!(key, "Condition failed, returning false");
                     return false;
                 }
@@ -352,6 +366,45 @@ mod tests {
         assert!(!evaluate_condition(&json!("0x2222222222222222222222222222222222222222"), &either));
         assert!(evaluate_condition(&json!(5), "=5 || > 10"));
         assert!(!evaluate_condition(&json!(6), "=5 || > 10"));
+    }
+
+    #[test]
+    fn test_legacy_conditions_repeating_the_field_name() {
+        // `"value": ">=2000000000000000000 && value <=4000000000000000000"` from the streams and
+        // chatbots docs: the field name is repeated after `&&`
+        let range = ">=2000000000000000000 && value <=4000000000000000000";
+        let matches = |value: &str| {
+            let conditions = vec![json!({ "value": range }).as_object().unwrap().clone()];
+            filter_event_data_by_conditions(&json!({ "value": value }), &conditions)
+        };
+        assert!(matches("3000000000000000000"));
+        assert!(matches("2000000000000000000"));
+        assert!(matches("4000000000000000000"));
+        assert!(!matches("1000000000000000000"));
+        assert!(!matches("5000000000000000000"));
+
+        // `||` variant from the docs, and the name before the first clause
+        let either = vec![json!({ "value": ">=10 || value <=2" }).as_object().unwrap().clone()];
+        assert!(filter_event_data_by_conditions(&json!({ "value": "1" }), &either));
+        assert!(!filter_event_data_by_conditions(&json!({ "value": "5" }), &either));
+        let both =
+            vec![json!({ "value": "value >= 2 && value <= 4" }).as_object().unwrap().clone()];
+        assert!(filter_event_data_by_conditions(&json!({ "value": "3" }), &both));
+        assert!(!filter_event_data_by_conditions(&json!({ "value": "5" }), &both));
+
+        // nested keys work too
+        let nested = vec![json!({ "quoteParams.profileId": ">=1 && quoteParams.profileId <=3" })
+            .as_object()
+            .unwrap()
+            .clone()];
+        assert!(filter_event_data_by_conditions(
+            &json!({ "quoteParams": { "profileId": 2 } }),
+            &nested
+        ));
+
+        // only the condition's own field name is dropped, not a longer name that starts with it
+        let other = vec![json!({ "val": ">=1 && value <=3" }).as_object().unwrap().clone()];
+        assert!(!filter_event_data_by_conditions(&json!({ "val": "2", "value": "2" }), &other));
     }
 
     #[test]

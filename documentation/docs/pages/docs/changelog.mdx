@@ -5,12 +5,14 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: stream and chat `conditions` that repeat the field name after `&&` or `||` now match, like the docs example `"value": ">=2000000000000000000 && value <=4000000000000000000"`. Before, such a condition never matched, so every event was filtered out of the stream or chat alert
 - fix: `format_value` in chat `template_inline` now formats negative amounts (`-1500000000000000000` with 18 decimals shows `-1.5`), such as `amount0` or `amount1` of a Uniswap V3 `Swap`. Before, it inserted the raw value
 - fix: Postgres now stores `int40` to `int64` event params and arrays of them correctly, such as `price` in Pyth's `PriceFeedUpdate`. Before, `5` was stored as `0.00000`, `65536` failed with `invalid sign in external "numeric" value`, and a negative value stopped a no-code project. Rows already stored are not repaired
 - fix: `uint40[]` to `uint64[]` event params no longer fail in Postgres batches of more than 100 events, as they did in 1.2.3
 
 ### Features
 -------------------------------------------------
+- feat: **Binary storage for no-code Postgres** — new `storage.postgres.binary_storage` flag (default `false`) persists addresses and large `int`/`uint` values as raw `BYTEA` instead of hex strings, roughly halving on-disk size for those columns. Opt-in and Postgres-only; affected columns (`address`, `int`/`uint` with size `>= 136`, and their arrays) are created as `BYTEA`/`BYTEA[]`, while small integers, `bytes`/`bytesN` and other types are unchanged. Enable on a fresh database or recreate the tables, since it changes column types and how rows are written ([#141](https://github.com/joshstevens19/rindexer/issues/141)).
 
 ## Releases
 -------------------------------------------------
