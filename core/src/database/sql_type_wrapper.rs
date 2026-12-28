@@ -959,8 +959,7 @@ impl ToSql for EthereumSqlTypeWrapper {
                 } else {
                     let values_strings: Vec<String> =
                         values.iter().map(|v| v.to_string()).collect();
-                    let formatted_str = values_strings.join(",");
-                    String::to_sql(&formatted_str, ty, out)
+                    EthereumSqlTypeWrapper::VecStringVarchar(values_strings).to_sql(ty, out)
                 }
             }
             EthereumSqlTypeWrapper::VecI256Bytes(values) => {
@@ -978,8 +977,7 @@ impl ToSql for EthereumSqlTypeWrapper {
                 } else {
                     let values_strings: Vec<String> =
                         values.iter().map(|v| v.to_string()).collect();
-                    let formatted_str = values_strings.join(",");
-                    String::to_sql(&formatted_str, ty, out)
+                    values_strings.to_sql(ty, out)
                 }
             }
             EthereumSqlTypeWrapper::B128(value) => {
@@ -2306,6 +2304,36 @@ mod tests {
             matches!(&values[..], [EthereumSqlTypeWrapper::VecI64(v)] if *v == [-5]),
             "{values:?}"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn int256_array_is_written_as_a_postgres_array() {
+        use tokio_postgres::types::FromSql;
+
+        let values = vec![I256::try_from(5).unwrap(), I256::MIN];
+        let mut out = BytesMut::new();
+        EthereumSqlTypeWrapper::VecI256(values.clone())
+            .to_sql(&PgType::VARCHAR_ARRAY, &mut out)
+            .unwrap();
+
+        let stored = Vec::<String>::from_sql(&PgType::VARCHAR_ARRAY, &out).unwrap();
+        assert_eq!(stored, values.iter().map(I256::to_string).collect::<Vec<_>>());
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn u512_array_is_written_as_a_postgres_array() {
+        use tokio_postgres::types::FromSql;
+
+        let values = vec![U512::from(5u64), U512::MAX];
+        let mut out = BytesMut::new();
+        EthereumSqlTypeWrapper::VecU512(values.clone())
+            .to_sql(&PgType::TEXT_ARRAY, &mut out)
+            .unwrap();
+
+        let stored = Vec::<String>::from_sql(&PgType::TEXT_ARRAY, &out).unwrap();
+        assert_eq!(stored, values.iter().map(U512::to_string).collect::<Vec<_>>());
     }
 
     #[test]
