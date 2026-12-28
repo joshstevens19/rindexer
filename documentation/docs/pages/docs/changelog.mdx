@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: `rindexer start --watch` now reloads when a network's `reorg_handling`, `get_logs_settings`, `disable_logs_bloom_checks`, `multicall3_address` or `reth` settings change. Before, such an edit was logged as "no meaningful changes detected" and kept the old settings until a manual restart
 
 ### Features
 -------------------------------------------------
