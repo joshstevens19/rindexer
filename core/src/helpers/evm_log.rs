@@ -60,7 +60,10 @@ fn map_token_to_raw_values(token: &DynSolValue) -> Vec<String> {
     match token {
         DynSolValue::Address(addr) => vec![format!("{:?}", addr)],
         DynSolValue::FixedBytes(bytes, _) => vec![format!("{:?}", bytes)],
-        DynSolValue::Bytes(bytes) => vec![format!("{:?}", bytes)],
+        // Dynamic `bytes` wraps a `Vec<u8>`; its `Debug` is a decimal array
+        // (e.g. `[222, 173, 190, 239]`), so hex-encode it to match `bytesN`
+        // above, Postgres storage, and the stream/JSON mappers (all `0x`-hex).
+        DynSolValue::Bytes(bytes) => vec![format!("0x{}", hex::encode(bytes))],
         DynSolValue::Int(int, _) => {
             vec![int.to_string()]
         }
@@ -191,6 +194,31 @@ mod tests {
         let mut parse = log_parser(&event);
         assert_eq!(parse(&log), parse_log(&event, &log));
         assert!(parse(&log).is_none());
+    }
+
+    #[test]
+    fn dynamic_bytes_map_to_hex_not_a_decimal_array() {
+        // Dynamic `bytes` must serialize as `0x`-hex, consistent with `bytesN`,
+        // Postgres, and the JSON mappers — not a Rust debug array.
+        assert_eq!(
+            map_token_to_raw_values(&DynSolValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef])),
+            vec!["0xdeadbeef".to_string()]
+        );
+        // Empty `bytes` is `0x`, not `[]`.
+        assert_eq!(map_token_to_raw_values(&DynSolValue::Bytes(vec![])), vec!["0x".to_string()]);
+        // A `bytes` array hex-encodes each element.
+        assert_eq!(
+            map_token_to_raw_values(&DynSolValue::Array(vec![
+                DynSolValue::Bytes(vec![0x01, 0x02]),
+                DynSolValue::Bytes(vec![0xff]),
+            ])),
+            vec!["[0x0102, 0xff]".to_string()]
+        );
+        // Fixed `bytesN` was already `0x`-hex and stays that way.
+        assert_eq!(
+            map_token_to_raw_values(&DynSolValue::FixedBytes(B256::with_last_byte(1), 32)),
+            vec![format!("0x{}", "00".repeat(31) + "01")]
+        );
     }
 
     #[test]
