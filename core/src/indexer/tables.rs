@@ -159,6 +159,8 @@ use crate::database::{
         write_mode::PgWriteMode,
     },
 };
+#[cfg(feature = "postgres")]
+use crate::indexer::reorg::task::{is_numeric_pg_type, journal_where_key};
 use crate::{
     adaptive_concurrency::ADAPTIVE_CONCURRENCY,
     database::{
@@ -4444,6 +4446,7 @@ async fn execute_postgres_operation(
     let short_table_name = table_name.split('.').next_back().unwrap_or(table_name);
     let event_name = format!("Tables::{}", short_table_name);
 
+    let journal = build_journal_inserts(table_name, operation, &fresh_rows, &batch_rows);
     execute_dynamic_batch_operation(
         PgWriteMode::Tx(tx),
         table_name,
@@ -4454,7 +4457,7 @@ async fn execute_postgres_operation(
     )
     .await?;
 
-    journal_non_reversible_ops_in_tx(tx, table_name, table_def, operation, &fresh_rows).await?;
+    journal_non_reversible_ops_in_tx(tx, table_name, journal).await?;
 
     let op_label = match operation.operation_type {
         OperationType::Upsert => "UPSERT",
@@ -4921,12 +4924,12 @@ fn extract_row_metadata(row: &TableRowData) -> Option<(u64, u64, u64)> {
 
 /// Build where_key string and collect journal value rows for non-reversible operations.
 /// Returns a list of SQL VALUES tuples ready to be joined into a batch INSERT.
+#[cfg(feature = "clickhouse")]
 fn collect_journal_values(
     derived_table: &str,
     table_def: &Table,
     operation: &TableOperation,
     rows: &[TableRowData],
-    escape_quote: &str,
 ) -> Vec<String> {
     let non_reversible: Vec<&SetColumn> =
         operation.set.iter().filter(|sc| sc.action.reverse().is_none()).collect();
@@ -4956,7 +4959,7 @@ fn collect_journal_values(
         if where_clauses.is_empty() {
             continue;
         }
-        let where_key_str = where_clauses.join(",").replace('\'', escape_quote);
+        let where_key_str = where_clauses.join(",").replace('\'', "\\'");
 
         for sc in &non_reversible {
             let value_str = match row.columns.get(sc.column.as_str()) {
@@ -4981,27 +4984,81 @@ fn collect_journal_values(
     value_tuples
 }
 
-/// Builds the Postgres `rindexer_internal.derived_op_log` INSERT for non-reversible
-/// (Set/Max/Min) operations, or `None` when there is nothing to journal.
-/// Batches all rows into a single statement.
+/// Builds the Postgres `rindexer_internal.derived_op_log` INSERTs for non-reversible
+/// (Set/Max/Min) operations, with their parameters.
+///
+/// `written` holds the columns of each row as the table write binds them: with the same
+/// values and types, Postgres prints them here as it prints the columns of the table.
 #[cfg(feature = "postgres")]
-fn build_journal_sql(
+fn build_journal_inserts(
     derived_table: &str,
-    table_def: &Table,
     operation: &TableOperation,
     rows: &[TableRowData],
-) -> Option<String> {
-    let values = collect_journal_values(derived_table, table_def, operation, rows, "''");
-    if values.is_empty() {
-        return None;
+    written: &[Vec<DynamicColumnDefinition>],
+) -> Vec<(String, Vec<EthereumSqlTypeWrapper>)> {
+    let non_reversible: Vec<&SetColumn> =
+        operation.set.iter().filter(|sc| sc.action.reverse().is_none()).collect();
+    let is_journaled =
+        |column: &DynamicColumnDefinition| non_reversible.iter().any(|sc| sc.column == column.name);
+    let is_restorable =
+        matches!(operation.operation_type, OperationType::Upsert | OperationType::Update);
+    if !is_restorable || !written.first().is_some_and(|columns| columns.iter().any(is_journaled)) {
+        return vec![];
     }
 
-    Some(format!(
-        "INSERT INTO rindexer_internal.derived_op_log \
-         (derived_table, network, where_key, column_name, value, block_number, tx_index, log_index) \
-         VALUES {}",
-        values.join(", ")
-    ))
+    // Postgres accepts 32767 parameters, and the table write binds more of them for each row
+    let max_rows = (32767 / written[0].len()).max(1);
+    rows.chunks(max_rows)
+        .zip(written.chunks(max_rows))
+        .map(|(rows, written)| {
+            let mut params: Vec<EthereumSqlTypeWrapper> = Vec::new();
+            let mut tuples: Vec<String> = Vec::new();
+            for (row, columns) in rows.iter().zip(written) {
+                let Some((block, tx_index, log_index)) = extract_row_metadata(row) else {
+                    continue;
+                };
+                let mut bind = |column: &DynamicColumnDefinition| {
+                    params.push(column.value.clone());
+                    format!("${}::{}", params.len(), column.sql_type.as_str())
+                };
+
+                let mut keys: Vec<_> = columns
+                    .iter()
+                    .filter(|column| {
+                        // The key of a single-row table is a column that rindexer adds
+                        operation.where_clause.contains_key(&column.name)
+                            || column.name == injected_columns::RINDEXER_ID
+                    })
+                    .map(|column| (column.name.as_str(), bind(column), column.sql_type.as_str()))
+                    .collect();
+                keys.sort(); // the reorg rebuilds the key in the same order
+                let where_key = journal_where_key(&keys);
+
+                for column in columns.iter().filter(|column| is_journaled(column)) {
+                    let value = bind(column);
+                    let (value, value_text) = if is_numeric_pg_type(column.sql_type.as_str()) {
+                        (value, "NULL".to_string())
+                    } else {
+                        ("NULL".to_string(), format!("{value}::TEXT"))
+                    };
+                    tuples.push(format!(
+                        "('{derived_table}', '{network}', {where_key}, '{column}', {value}, \
+                         {value_text}, {block}, {tx_index}, {log_index})",
+                        network = row.network,
+                        column = column.name,
+                    ));
+                }
+            }
+            let sql = format!(
+                "INSERT INTO rindexer_internal.derived_op_log \
+                 (derived_table, network, where_key, column_name, value, value_text, \
+                 block_number, tx_index, log_index) VALUES {}",
+                tuples.join(", ")
+            );
+            (sql, params)
+        })
+        .filter(|(_, params)| !params.is_empty())
+        .collect()
 }
 
 /// Journals non-reversible operations inside the caller's transaction, under a SQL savepoint.
@@ -5017,23 +5074,26 @@ fn build_journal_sql(
 async fn journal_non_reversible_ops_in_tx(
     tx: &PgTransaction<'_>,
     derived_table: &str,
-    table_def: &Table,
-    operation: &TableOperation,
-    rows: &[TableRowData],
+    inserts: Vec<(String, Vec<EthereumSqlTypeWrapper>)>,
 ) -> Result<(), String> {
-    let Some(sql) = build_journal_sql(derived_table, table_def, operation, rows) else {
+    if inserts.is_empty() {
         return Ok(());
-    };
+    }
 
     tx.batch_execute("SAVEPOINT rindexer_journal").await.map_err(|e| pg_error_to_string(&e))?;
-    if let Err(e) = tx.batch_execute(&sql).await {
-        tracing::error!(
-            table = %derived_table,
-            "Failed to journal non-reversible ops: {:?}", e
-        );
-        tx.batch_execute("ROLLBACK TO SAVEPOINT rindexer_journal")
-            .await
-            .map_err(|e| pg_error_to_string(&e))?;
+    for (sql, params) in &inserts {
+        let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+            params.iter().map(|param| param as _).collect();
+        if let Err(e) = tx.execute(sql.as_str(), &params).await {
+            tracing::error!(
+                table = %derived_table,
+                "Failed to journal non-reversible ops: {:?}", e
+            );
+            tx.batch_execute("ROLLBACK TO SAVEPOINT rindexer_journal")
+                .await
+                .map_err(|e| pg_error_to_string(&e))?;
+            break;
+        }
     }
     tx.batch_execute("RELEASE SAVEPOINT rindexer_journal").await.map_err(|e| pg_error_to_string(&e))
 }
@@ -5048,7 +5108,7 @@ async fn journal_non_reversible_ops_clickhouse(
     operation: &TableOperation,
     rows: &[TableRowData],
 ) {
-    let values = collect_journal_values(derived_table, table_def, operation, rows, "\\'");
+    let values = collect_journal_values(derived_table, table_def, operation, rows);
     if values.is_empty() {
         return;
     }
@@ -5069,6 +5129,7 @@ async fn journal_non_reversible_ops_clickhouse(
 }
 
 /// Format an EthereumSqlTypeWrapper as a SQL literal for WHERE clauses.
+#[cfg(feature = "clickhouse")]
 fn format_wrapper_for_sql(w: &EthereumSqlTypeWrapper) -> String {
     match w {
         EthereumSqlTypeWrapper::String(s) => format!("'{}'", s.replace('\'', "''")),
@@ -5108,6 +5169,7 @@ fn format_wrapper_for_sql(w: &EthereumSqlTypeWrapper) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "clickhouse")]
     #[test]
     fn format_wrapper_for_sql_renders_numeric_wrappers_as_numbers() {
         let negative = I256::try_from(-568538358510333668745i128).unwrap();
