@@ -12,9 +12,9 @@ use crate::manifest::contract::{
     SimpleEventOrContractEvent,
 };
 use crate::{
-    indexer::Indexer,
+    indexer::{native_transfer::NATIVE_TRANSFER_CONTRACT_NAME, Indexer},
     manifest::{
-        contract::Contract,
+        contract::{Contract, Table},
         global::Global,
         graphql::GraphQLSettings,
         native_transfer::{deserialize_native_transfers, NativeTransferDetails, NativeTransfers},
@@ -280,6 +280,16 @@ impl Manifest {
             // semantics (see `set_native_transfer_networks`) — live by default.
             None => true,
         }
+    }
+
+    /// The custom tables of each contract and of native transfers, with the contract name used
+    /// for their database schema.
+    pub fn custom_tables(&self) -> impl Iterator<Item = (&str, &Vec<Table>)> {
+        self.contracts
+            .iter()
+            .map(|contract| (contract.name.as_str(), &contract.tables))
+            .chain([(NATIVE_TRANSFER_CONTRACT_NAME, &self.native_transfers.tables)])
+            .filter_map(|(name, tables)| Some((name, tables.as_ref()?)))
     }
 
     /// Check if the manifest has opted-in to indexing native transfers. It is off by default.

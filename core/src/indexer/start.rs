@@ -1,5 +1,7 @@
 #[cfg(feature = "clickhouse")]
 use crate::database::clickhouse::client::{ClickhouseClient, ClickhouseConnectionError};
+#[cfg(feature = "clickhouse")]
+use crate::indexer::last_synced::TRACE_CLICKHOUSE;
 use crate::{
     abi::{ABIInput, ABIItem},
     database::{
@@ -363,12 +365,11 @@ async fn start_indexing_traces(
         let provider = network_details.cached_provider.clone();
         let config = config.clone();
 
-        let block_processor_handle = tokio::spawn(native_transfer_block_processor_inner(
-            network_name,
-            provider,
-            config,
-            block_rx,
-        ));
+        let block_processor =
+            native_transfer_block_processor_inner(network_name, provider, config, block_rx);
+        #[cfg(feature = "clickhouse")]
+        let block_processor = TRACE_CLICKHOUSE.scope(clickhouse.clone(), block_processor);
+        let block_processor_handle = tokio::spawn(block_processor);
 
         non_blocking_process_events.push(block_processor_handle);
     }

@@ -244,12 +244,8 @@ pub async fn detect_schema_changes(
 ) -> Result<Vec<SchemaChange>, String> {
     let mut changes: Vec<SchemaChange> = vec![];
 
-    for contract in &manifest.contracts {
-        let Some(tables) = &contract.tables else {
-            continue;
-        };
-
-        let database = generate_indexer_contract_schema_name(&manifest.name, &contract.name);
+    for (contract_name, tables) in manifest.custom_tables() {
+        let database = generate_indexer_contract_schema_name(&manifest.name, contract_name);
 
         for table in tables {
             let table_name = camel_to_snake(&table.name);

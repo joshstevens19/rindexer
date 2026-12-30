@@ -13,7 +13,10 @@ use crate::{
         },
     },
     helpers::camel_to_snake,
-    indexer::Indexer,
+    indexer::{
+        native_transfer::{NATIVE_TRANSFER_ABI, NATIVE_TRANSFER_CONTRACT_NAME},
+        Indexer,
+    },
     manifest::contract::{injected_columns, FactoryDetailsYaml, Table},
     types::code::Code,
 };
@@ -92,6 +95,33 @@ pub fn generate_tables_for_indexer_clickhouse(
         ));
 
         sql.push_str(&generate_internal_factory_event_table_sql(&indexer.name, &factories));
+    }
+
+    if indexer.native_transfers.enabled {
+        let abi_items: Vec<ABIItem> =
+            serde_json::from_str(NATIVE_TRANSFER_ABI).expect("JSON was not well-formatted");
+        let event_names = ABIItem::extract_event_names_and_signatures_from_abi(abi_items)?;
+        let schema_name =
+            generate_indexer_contract_schema_name(&indexer.name, NATIVE_TRANSFER_CONTRACT_NAME);
+        let networks = indexer.native_transfers.networks.iter().flatten();
+        let networks: Vec<&str> = networks.map(|d| d.network.as_str()).collect();
+
+        if !disable_event_tables {
+            sql.push_str(format!("CREATE DATABASE IF NOT EXISTS {};", schema_name).as_str());
+            info!("Creating database if not exists: {}", schema_name);
+
+            sql.push_str(&generate_event_table_clickhouse(&event_names, &schema_name));
+
+            if let Some(tables) = &indexer.native_transfers.tables {
+                sql.push_str(&generate_tables_clickhouse(tables, &schema_name));
+            }
+        }
+
+        sql.push_str(&generate_internal_event_table_clickhouse(
+            &event_names,
+            &schema_name,
+            networks,
+        ));
     }
 
     Ok(Code::new(sql))
