@@ -40,7 +40,7 @@ use crate::database::postgres::{
 };
 use crate::{
     database::{
-        generate::generate_indexer_contract_schema_name,
+        generate::{generate_indexer_contract_schema_name, generate_tables_sql},
         postgres::generate::{
             generate_derived_op_log_table_sql, generate_internal_event_table_name,
         },
@@ -1438,6 +1438,44 @@ async fn set_only_table_keeps_sequence_guard_in_tx() {
     harness.run_batch(&tables, "Transfer", &newest).await.expect("newest batch");
     assert_eq!(harness.holder_values(&table, "last_amount").await.get(&holder), Some(&7));
     assert_eq!(harness.cursor_block().await, Some((BASE_BLOCK + 100) as i64));
+}
+
+/// `global: true` with `cross_chain: true`, like `global_supply` in the docs: no column of the
+/// manifest identifies the row.
+#[tokio::test]
+async fn global_cross_chain_table_has_one_row_for_all_networks() {
+    let harness = Harness::start("supply", "Transfer", None).await;
+    let supply = harness.runtime(parse_table(
+        r#"
+name: global_supply
+cross_chain: true
+global: true
+columns:
+  - { name: total, type: uint256, default: "0" }
+  - { name: last_value, type: uint256 }
+events:
+  - event: Transfer
+    operations:
+      - type: upsert
+        set:
+          - { column: total, action: add, value: $value }
+          - { column: last_value, action: set, value: $value }
+"#,
+    ));
+    let sql =
+        generate_tables_sql(std::slice::from_ref(&supply.table), "supply", &harness.schema, &[]);
+    harness.client.batch_execute(&sql).await.expect("the table must be created");
+    let tables = [supply];
+
+    let ethereum = transfer_events(BASE_BLOCK, &[(0x11, 0xAA, 10), (0x11, 0xBB, 20)]);
+    harness.run_batch(&tables, "Transfer", &ethereum).await.expect("first network");
+    let mut polygon = transfer_events(BASE_BLOCK + 10, &[(0x11, 0xAA, 5)]);
+    polygon[0].1 = "polygon".to_string();
+    harness.run_batch(&tables, "Transfer", &polygon).await.expect("second network");
+
+    let sql = format!("SELECT ROW(total, last_value)::TEXT FROM {}", tables[0].full_table_name);
+    let row = harness.client.query_one(&sql, &[]).await.expect("one row for all networks");
+    assert_eq!(row.get::<_, &str>(0), "(35,5)");
 }
 
 /// `DATABASE_POOL_SIZE=1`: a full batch (two-operation table, a journaled `set` table,

@@ -202,8 +202,8 @@ fn get_expected_columns(table: &Table) -> HashMap<String, String> {
         columns.insert("network".to_string(), "character varying".to_string());
     }
 
-    // For insert-only tables, add auto-incrementing ID column
-    if table.is_insert_only() {
+    // For insert-only and single-row tables, add ID column
+    if table.is_insert_only() || table.is_single_row() {
         // BIGSERIAL shows up as "bigint" in information_schema
         columns.insert(injected_columns::RINDEXER_ID.to_string(), "bigint".to_string());
     }
@@ -261,9 +261,9 @@ fn get_expected_pk_columns(table: &Table) -> Vec<String> {
         pk_columns.push("network".to_string());
     }
 
-    // For insert-only tables, use auto-incrementing rindexer_id as PK
+    // For insert-only and single-row tables, use rindexer_id as PK
     // For other tables, use the where clause columns as PK
-    if table.is_insert_only() {
+    if table.is_insert_only() || table.is_single_row() {
         pk_columns.push(injected_columns::RINDEXER_ID.to_string());
     } else {
         for pk_col in table.primary_key_columns() {

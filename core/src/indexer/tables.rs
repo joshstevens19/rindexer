@@ -4397,6 +4397,16 @@ async fn execute_postgres_operation(
             ));
         }
 
+        if table_def.is_single_row() {
+            columns.push(DynamicColumnDefinition::new(
+                injected_columns::RINDEXER_ID.to_string(),
+                EthereumSqlTypeWrapper::I64(1),
+                BatchOperationSqlType::Bigint,
+                BatchOperationColumnBehavior::Distinct,
+                BatchOperationAction::Where,
+            ));
+        }
+
         for column in &table_def.columns {
             let column_type = column.resolved_type();
             let value = if let Some(v) = row.columns.get(&column.name) {
