@@ -75,6 +75,10 @@ pub struct FetchLogsResult {
     pub to_block: U64,
     /// If set, a reorg was detected. Consumer should clean up storage before re-indexing.
     pub reorg: Option<ReorgInfo>,
+    /// True when this batch comes from the live-indexing pass (new blocks at the
+    /// head). False during historical backfill. Drives `live_indexed_only` stream
+    /// destinations and `rindexer::in_live_indexing()`.
+    pub is_live: bool,
 }
 
 /// The last block a fetch of `..=to_block` that returned `logs` covers. With logs the stream
@@ -577,6 +581,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                             from_block,
                             to_block: covered_to,
                             reorg: None,
+                            is_live: false,
                         }));
                     }
                     Err(error) => {
@@ -602,6 +607,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                     from_block,
                     to_block: covered_to,
                     reorg: None,
+                    is_live: false,
                 }));
             }
 
@@ -1305,7 +1311,13 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
 
             let result = if timestamps {
                 if let Ok(logs) = block_clock.attach_log_timestamps(logs).await {
-                    Some(FetchLogsResult { logs, from_block, to_block: covered_to, reorg: None })
+                    Some(FetchLogsResult {
+                        logs,
+                        from_block,
+                        to_block: covered_to,
+                        reorg: None,
+                        is_live: false,
+                    })
                 } else {
                     return (
                         None,
@@ -1320,7 +1332,13 @@ async fn fetch_logs_once<P: ChainProvider + ?Sized>(
                     );
                 }
             } else {
-                Some(FetchLogsResult { logs, from_block, to_block: covered_to, reorg: None })
+                Some(FetchLogsResult {
+                    logs,
+                    from_block,
+                    to_block: covered_to,
+                    reorg: None,
+                    is_live: false,
+                })
             };
 
             if logs_empty {
@@ -1676,6 +1694,7 @@ async fn live_indexing_stream(
                     from_block: U64::from(fork_block),
                     to_block: U64::from(fork_block),
                     reorg: Some(reth_reorg),
+                    is_live: true,
                 }))
                 .await;
 
@@ -1921,6 +1940,7 @@ async fn live_indexing_stream(
                                         from_block,
                                         to_block,
                                         reorg: None,
+                                        is_live: true,
                                     }))
                                     .await
                                 {
@@ -2100,6 +2120,7 @@ async fn live_indexing_stream(
                                                             depth,
                                                             affected_tx_hashes: vec![],
                                                         }),
+                                                        is_live: true,
                                                     }))
                                                     .await;
                                             }
@@ -2163,6 +2184,7 @@ async fn live_indexing_stream(
                                                 from_block,
                                                 to_block: covered_to,
                                                 reorg: None,
+                                                is_live: true,
                                             }))
                                             .await
                                         {
@@ -4996,6 +5018,7 @@ mod tests {
                         from_block: U64::from(b),
                         to_block: U64::from(b),
                         reorg: None,
+                        is_live: false,
                     })
                 })
                 .collect();

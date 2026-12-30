@@ -140,25 +140,31 @@ async fn process_event_logs(
 
         // Reorg-bearing batches bypass coalescing — the coordinator's rollback
         // semantics require standalone delivery in order.
-        let (mut coalesced_logs, mut final_from_block, mut final_to_block) = match result {
-            Ok(fetch_result) => {
-                if fetch_result.reorg.is_some() {
-                    dispatch_batch(
-                        &config,
-                        &callback_permits,
-                        fetch_result,
-                        block_until_indexed,
-                        &mut in_flight,
+        let (mut coalesced_logs, mut final_from_block, mut final_to_block, batch_is_live) =
+            match result {
+                Ok(fetch_result) => {
+                    if fetch_result.reorg.is_some() {
+                        dispatch_batch(
+                            &config,
+                            &callback_permits,
+                            fetch_result,
+                            block_until_indexed,
+                            &mut in_flight,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    (
+                        fetch_result.logs,
+                        fetch_result.from_block,
+                        fetch_result.to_block,
+                        fetch_result.is_live,
                     )
-                    .await?;
-                    continue;
                 }
-                (fetch_result.logs, fetch_result.from_block, fetch_result.to_block)
-            }
-            Err(e) => {
-                return Err(Box::new(ProviderError::CustomError(e.to_string())));
-            }
-        };
+                Err(e) => {
+                    return Err(Box::new(ProviderError::CustomError(e.to_string())));
+                }
+            };
 
         // Drain any additional READY results (non-blocking via now_or_never).
         // SAFETY: tokio mpsc Receiver::recv/poll_recv is cancel-safe — dropping
@@ -181,6 +187,38 @@ async fn process_event_logs(
                                 from_block: final_from_block,
                                 to_block: final_to_block,
                                 reorg: None,
+                                is_live: batch_is_live,
+                            },
+                            block_until_indexed,
+                            &mut in_flight,
+                        )
+                        .await?;
+                        dispatch_batch(
+                            &config,
+                            &callback_permits,
+                            fetch_result,
+                            block_until_indexed,
+                            &mut in_flight,
+                        )
+                        .await?;
+                        continue 'outer;
+                    }
+                    // Never coalesce across the historical→live boundary: a
+                    // merged batch carries a single `is_live`, and `live_indexed_only`
+                    // streams must not misclassify its events. The producer enqueues
+                    // all historical results before any live one, so in practice this
+                    // only trips at the single handoff batch. Flush what we have, then
+                    // dispatch the phase-changed result standalone.
+                    if fetch_result.is_live != batch_is_live {
+                        dispatch_batch(
+                            &config,
+                            &callback_permits,
+                            FetchLogsResult {
+                                logs: std::mem::take(&mut coalesced_logs),
+                                from_block: final_from_block,
+                                to_block: final_to_block,
+                                reorg: None,
+                                is_live: batch_is_live,
                             },
                             block_until_indexed,
                             &mut in_flight,
@@ -228,6 +266,7 @@ async fn process_event_logs(
                 from_block: final_from_block,
                 to_block: final_to_block,
                 reorg: None,
+                is_live: batch_is_live,
             },
             block_until_indexed,
             &mut in_flight,
@@ -816,8 +855,13 @@ async fn live_indexing_for_contract_event_dependencies(
                     let last_log = logs.last().cloned();
                     let covered_to = covered_to_block(&logs, to_block);
 
-                    let fetched_logs =
-                        Ok(FetchLogsResult { logs, from_block, to_block: covered_to, reorg: None });
+                    let fetched_logs = Ok(FetchLogsResult {
+                        logs,
+                        from_block,
+                        to_block: covered_to,
+                        reorg: None,
+                        is_live: true,
+                    });
 
                     let result = handle_logs_result(
                         Arc::clone(config),
@@ -958,6 +1002,12 @@ async fn handle_logs_result(
                 return Ok(tokio::spawn(async {}));
             }
 
+            // Phase of this specific batch, set by the producer: historical
+            // backfill is `false`, the live-indexing pass is `true`. This is NOT
+            // `config.live_indexing()` — that is a static property that is already
+            // `true` during a live contract's historical backfill.
+            let live = result.is_live;
+
             let writer_guard =
                 event_writer_barrier(&config.network_contract().network).read_owned().await;
 
@@ -979,14 +1029,20 @@ async fn handle_logs_result(
             if let Ok(permit) = callback_permits.clone().acquire_owned().await {
                 let task = tokio::spawn(async move {
                     let _writer_guard = writer_guard;
-                    trigger_event(config, fn_data, result.to_block).await;
-                    drop(permit)
+                    crate::indexing_phase::with_indexing_phase(live, async move {
+                        trigger_event(config, fn_data, result.to_block).await;
+                        drop(permit);
+                    })
+                    .await;
                 });
 
                 Ok(task)
             } else {
                 let _writer_guard = writer_guard;
-                trigger_event(config, fn_data, result.to_block).await;
+                crate::indexing_phase::with_indexing_phase(live, async move {
+                    trigger_event(config, fn_data, result.to_block).await;
+                })
+                .await;
                 Ok(tokio::spawn(async {}))
             }
         }

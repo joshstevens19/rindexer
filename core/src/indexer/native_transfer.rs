@@ -82,13 +82,13 @@ pub struct NativeTransfer {
 }
 
 /// Push a range of blocks to the back-pressured channel and block producer when full.
-async fn push_range(block_tx: &mpsc::Sender<U64>, last: U64, latest: U64) {
+async fn push_range(block_tx: &mpsc::Sender<(U64, bool)>, last: U64, latest: U64, is_live: bool) {
     let range: RangeInclusive<u64> =
         last.try_into().expect("U64 fits u64")..=latest.try_into().expect("U64 fits u64");
     let mut range = range.collect::<VecDeque<_>>();
 
     while let Some(block) = range.pop_front() {
-        if let Err(e) = block_tx.send(U64::from(block)).await {
+        if let Err(e) = block_tx.send((U64::from(block), is_live)).await {
             if block_tx.is_closed() {
                 // Log error if not shutting down
                 if is_running() {
@@ -235,7 +235,7 @@ pub(crate) async fn native_transfer_detect_reorg_in_range(
 #[allow(clippy::too_many_arguments)]
 pub async fn native_transfer_block_fetch(
     publisher: Arc<dyn ChainProvider>,
-    block_tx: mpsc::Sender<U64>,
+    block_tx: mpsc::Sender<(U64, bool)>,
     start_block: U64,
     end_block: Option<U64>,
     indexing_distance_from_head: U64,
@@ -249,6 +249,10 @@ pub async fn native_transfer_block_fetch(
 ) -> Result<(), ProcessEventError> {
     let mut last_seen_block = start_block;
     let mut switch_watcher = EndpointSwitchWatcher::new(publisher.as_ref());
+    // False while backfilling history, true once we have first reached the tip.
+    // Every range pushed after that is the live pass and is marked accordingly so
+    // `live_indexed_only` streams and `in_live_indexing()` can tell them apart.
+    let mut caught_up = false;
 
     loop {
         if !is_running() || cancel_token.is_cancelled() {
@@ -370,8 +374,13 @@ pub async fn native_transfer_block_fetch(
                         NativeTransferReorgOutcome::Canonical
                         | NativeTransferReorgOutcome::NoCoordinator => {
                             debug!("Pushing trace blocks {} - {}", from_block, to_block);
-                            push_range(&block_tx, from_block, to_block).await;
+                            push_range(&block_tx, from_block, to_block, caught_up).await;
                             last_seen_block = to_block;
+                            // Reaching the (head-trimmed) tip means the historical
+                            // backfill is done; subsequent ranges are the live pass.
+                            if to_block >= block {
+                                caught_up = true;
+                            }
                         }
                         NativeTransferReorgOutcome::Rewound { rewind_to } => {
                             // `rewind_to` is the first canonical block to re-fetch (inclusive).
@@ -410,7 +419,7 @@ pub async fn native_transfer_block_processor(
     network_name: String,
     provider: Arc<dyn ChainProvider>,
     config: Arc<TraceProcessingConfig>,
-    mut block_rx: mpsc::Receiver<U64>,
+    mut block_rx: mpsc::Receiver<(U64, bool)>,
 ) -> Result<(), ProcessEventError> {
     // Set the concurrency used to make requests based on the method.
     //
@@ -419,7 +428,8 @@ pub async fn native_transfer_block_processor(
     let (initial_concurrent_requests, limit_concurrent_requests) = (5, RECOMMENDED_RPC_CHUNK_SIZE);
 
     let mut concurrent_requests: usize = initial_concurrent_requests;
-    let mut buffer: Vec<U64> = Vec::with_capacity(limit_concurrent_requests);
+    // Each entry pairs a block number with whether it belongs to the live pass.
+    let mut buffer: Vec<(U64, bool)> = Vec::with_capacity(limit_concurrent_requests);
 
     loop {
         if !is_running() || config.cancel_token.is_cancelled() {
@@ -439,11 +449,19 @@ pub async fn native_transfer_block_processor(
             continue;
         }
 
+        // A batch is live only if every block in it is from the live pass. The
+        // producer pushes all historical blocks before any live one, so this is
+        // all-or-nothing except for the single handoff batch, which we treat as
+        // historical rather than publish backfill to `live_indexed_only` streams.
+        let batch_is_live = buffer[..recv].iter().all(|(_, live)| *live);
+        let block_numbers: Vec<U64> = buffer[..recv].iter().map(|(num, _)| *num).collect();
+
         let processed_block = native_transfer_block_consumer(
             provider.clone(),
-            &buffer[..recv],
+            &block_numbers,
             &network_name,
             &config,
+            batch_is_live,
         )
         .await;
 
@@ -475,8 +493,8 @@ pub async fn native_transfer_block_processor(
                 warn!(
                     "Could not process '{}' block requests for {}..{}, Retrying in 500ms: {}",
                     network_name,
-                    &buffer.first().map(|n| n.as_limbs()[0]).unwrap_or_else(|| 0),
-                    &buffer.last().map(|n| n.as_limbs()[0]).unwrap_or_else(|| 0),
+                    &buffer.first().map(|n| n.0.as_limbs()[0]).unwrap_or_else(|| 0),
+                    &buffer.last().map(|n| n.0.as_limbs()[0]).unwrap_or_else(|| 0),
                     e.to_string(),
                 );
             }
@@ -519,6 +537,7 @@ pub async fn native_transfer_block_consumer(
     block_numbers: &[U64],
     network_name: &str,
     config: &Arc<TraceProcessingConfig>,
+    is_live: bool,
 ) -> Result<(), ProcessEventError> {
     let blocks = provider.get_block_by_number_batch(block_numbers, true).await?;
     let (from_block, to_block) = block_numbers
@@ -566,11 +585,14 @@ pub async fn native_transfer_block_consumer(
             TraceResult::new_block(b, network_name, provider.chain().id(), from_block, to_block)
         })
         .collect::<Vec<_>>();
-    config.trigger_event(blocks).await;
+    crate::indexing_phase::with_indexing_phase(is_live, async {
+        config.trigger_event(blocks).await;
 
-    if !native_transfers.is_empty() {
-        config.trigger_event(native_transfers).await;
-    }
+        if !native_transfers.is_empty() {
+            config.trigger_event(native_transfers).await;
+        }
+    })
+    .await;
 
     evm_trace_update_progress_and_last_synced_task(
         config.clone(),
@@ -932,7 +954,8 @@ mod tests {
         let block_numbers = vec![U64::from(10), U64::from(11)];
 
         let result =
-            native_transfer_block_consumer(provider, &block_numbers, "ethereum", &config).await;
+            native_transfer_block_consumer(provider, &block_numbers, "ethereum", &config, false)
+                .await;
 
         assert!(result.is_ok(), "Expected Ok when no blocks are returned");
     }
@@ -956,7 +979,8 @@ mod tests {
         let config = make_trace_config_async().await;
 
         let result =
-            native_transfer_block_consumer(provider, &[U64::from(42)], "ethereum", &config).await;
+            native_transfer_block_consumer(provider, &[U64::from(42)], "ethereum", &config, false)
+                .await;
 
         assert!(result.is_ok(), "Consumer should succeed when a native transfer block is present");
     }
@@ -982,6 +1006,33 @@ mod tests {
         assert_eq!(contracts.len(), 13);
         // 0x8007 is intentionally missing (not a system contract used in transfers)
         assert!(!contracts.contains(&"0x0000000000000000000000000000000000008007".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn push_range_tags_each_block_with_the_live_flag() {
+        // Historical backfill ranges carry `false`; live-pass ranges carry `true`.
+        // This is the signal `live_indexed_only` streams and `in_live_indexing()`
+        // ultimately read, so every block in the range must be tagged.
+        let (tx, mut rx) = mpsc::channel::<(U64, bool)>(64);
+
+        push_range(&tx, U64::from(1), U64::from(3), false).await;
+        push_range(&tx, U64::from(4), U64::from(4), true).await;
+        drop(tx);
+
+        let mut received = Vec::new();
+        while let Some(item) = rx.recv().await {
+            received.push(item);
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (U64::from(1), false),
+                (U64::from(2), false),
+                (U64::from(3), false),
+                (U64::from(4), true),
+            ]
+        );
     }
 
     // ----------------------------------------------------------------------
