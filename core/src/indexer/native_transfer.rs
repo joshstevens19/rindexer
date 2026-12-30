@@ -247,7 +247,8 @@ pub async fn native_transfer_block_fetch(
     #[cfg(feature = "clickhouse")] clickhouse: Option<Arc<ClickhouseClient>>,
     trace_registry: Arc<TraceCallbackRegistry>,
 ) -> Result<(), ProcessEventError> {
-    let mut last_seen_block = start_block;
+    // `start_block` itself is still to be fetched.
+    let mut last_seen_block = start_block.saturating_sub(U64::from(1));
     let mut switch_watcher = EndpointSwitchWatcher::new(publisher.as_ref());
 
     loop {
@@ -922,6 +923,38 @@ mod tests {
             )
             .into(),
         )
+    }
+
+    /// `start_block` comes from the manifest, or follows the last synced block: nothing has
+    /// indexed it yet.
+    #[tokio::test]
+    async fn block_fetch_includes_the_start_block() {
+        let head = make_block_with_native_transfer(44, Address::ZERO, Address::ZERO, U256::ONE);
+        let provider = Arc::new(MockChainProvider::new(1).with_blocks(vec![head]));
+        let (block_tx, mut block_rx) = mpsc::channel(8);
+
+        native_transfer_block_fetch(
+            provider,
+            block_tx,
+            U64::from(42),
+            Some(U64::from(43)),
+            U64::ZERO,
+            "ethereum".to_string(),
+            CancellationToken::new(),
+            #[cfg(feature = "postgres")]
+            None,
+            "test".to_string(),
+            None,
+            #[cfg(feature = "clickhouse")]
+            None,
+            Arc::new(TraceCallbackRegistry::new()),
+        )
+        .await
+        .unwrap();
+
+        let mut fetched = Vec::new();
+        block_rx.recv_many(&mut fetched, 8).await;
+        assert_eq!(fetched, [U64::from(42), U64::from(43)]);
     }
 
     #[tokio::test]
