@@ -3004,7 +3004,7 @@ fn extract_value_from_event(
         // Check for built-in transaction metadata fields first (all prefixed with rindexer_)
         match field_name {
             "rindexer_block_number" => {
-                return Some(uint_to_wrapper(U256::from(tx_metadata.block_number), column_type));
+                return Some(u64_to_wrapper(tx_metadata.block_number, column_type));
             }
             "rindexer_block_timestamp" => {
                 return tx_metadata.block_timestamp.map(|ts| uint_to_wrapper(ts, column_type));
@@ -3030,7 +3030,7 @@ fn extract_value_from_event(
                 return Some(uint_to_wrapper(tx_metadata.log_index, column_type));
             }
             "rindexer_tx_index" => {
-                return Some(uint_to_wrapper(U256::from(tx_metadata.tx_index), column_type));
+                return Some(u64_to_wrapper(tx_metadata.tx_index, column_type));
             }
             _ => {}
         }
@@ -3117,7 +3117,20 @@ fn array_to_wrapper(items: &[DynSolValue], inner_type: &ColumnType) -> EthereumS
 /// Converts a number that is not an event param (a `$rindexer_*` field or an arithmetic result)
 /// to the wrapper of its column type, as Postgres reads the binary value of a parameter as that type.
 pub(super) fn uint_to_wrapper(value: U256, column_type: &ColumnType) -> EthereumSqlTypeWrapper {
-    dyn_sol_value_to_wrapper(&DynSolValue::Uint(value, 256), column_type)
+    match column_type {
+        // These numbers are never negative, so 2^255 and above stay positive
+        ColumnType::Int128 | ColumnType::Int256 => EthereumSqlTypeWrapper::U256Numeric(value),
+        _ => dyn_sol_value_to_wrapper(&DynSolValue::Uint(value, 256), column_type),
+    }
+}
+
+/// Same as [`uint_to_wrapper`] for a block number or a transaction index, which a bytes column
+/// stores as 8 bytes in Postgres.
+pub(super) fn u64_to_wrapper(value: u64, column_type: &ColumnType) -> EthereumSqlTypeWrapper {
+    match column_type {
+        ColumnType::Bytes | ColumnType::Bytes32 => EthereumSqlTypeWrapper::U64BigInt(value),
+        _ => uint_to_wrapper(U256::from(value), column_type),
+    }
 }
 
 /// Converts a DynSolValue to the appropriate EthereumSqlTypeWrapper.
@@ -5715,6 +5728,48 @@ mod tests {
                     "{value} in a {column_type:?} column"
                 );
             }
+        }
+    }
+
+    /// These values were already stored correctly, so they must not change.
+    #[test]
+    fn test_computed_numbers_keep_their_stored_value() {
+        let half = U256::from(1u64) << 254usize;
+        // The first number that is negative when it is read as an int256
+        let expected_sum = half + half;
+        let params = vec![LogParam::new("value".to_string(), DynSolValue::Uint(half, 256))];
+        let meta = TxMetadata {
+            block_number: 20_000_000,
+            block_timestamp: None,
+            tx_hash: B256::ZERO,
+            block_hash: B256::ZERO,
+            contract_address: Address::ZERO,
+            log_index: U256::from(3u64),
+            tx_index: 5,
+        };
+        let extract = |value: &str, column_type: &ColumnType| {
+            extract_value_from_event(value, &params, &meta, column_type).unwrap()
+        };
+
+        for column_type in [ColumnType::Int128, ColumnType::Int256] {
+            let sum = extract("$value + $value", &column_type);
+            assert!(
+                matches!(sum, EthereumSqlTypeWrapper::U256Numeric(sum) if sum == expected_sum),
+                "2^255 in a {column_type:?} column: {sum:?}"
+            );
+        }
+
+        for column_type in [ColumnType::Bytes, ColumnType::Bytes32] {
+            let block = extract("$rindexer_block_number", &column_type);
+            let index = extract("$rindexer_tx_index", &column_type);
+            assert!(
+                matches!(block, EthereumSqlTypeWrapper::U64BigInt(20_000_000)),
+                "block number in a {column_type:?} column: {block:?}"
+            );
+            assert!(
+                matches!(index, EthereumSqlTypeWrapper::U64BigInt(5)),
+                "tx index in a {column_type:?} column: {index:?}"
+            );
         }
     }
 
