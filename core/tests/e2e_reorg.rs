@@ -1152,14 +1152,25 @@ async fn test_reorg_derived_table_cross_chain() {
     let env = TestEnv::new().await;
     let pg = env.pg_client().await;
     env.setup_base_tables(&pg).await;
+    let ch = env.rindexer_ch().await;
+    env.setup_ch_tables(&ch).await;
 
+    // A cross-chain table has no `network` column
     pg.batch_execute(
         "CREATE TABLE IF NOT EXISTS test_schema.cross_stats (
-             id SERIAL PRIMARY KEY,
+             rindexer_id BIGSERIAL PRIMARY KEY,
              rindexer_block_number BIGINT NOT NULL,
-             network VARCHAR(50) NOT NULL,
-             total NUMERIC NOT NULL
+             rindexer_tx_hash CHAR(66) NOT NULL
          );",
+    )
+    .await
+    .unwrap();
+    ch.execute(
+        "CREATE TABLE IF NOT EXISTS test_schema.cross_stats (
+             rindexer_block_number UInt64,
+             rindexer_tx_hash FixedString(66)
+         ) ENGINE = MergeTree
+         ORDER BY rindexer_block_number",
     )
     .await
     .unwrap();
@@ -1168,30 +1179,23 @@ async fn test_reorg_derived_table_cross_chain() {
     let block1 = send_ping(&env.http, &env.rpc_url, env.deployer, contract, 1).await;
     let block2 = send_ping(&env.http, &env.rpc_url, env.deployer, contract, 2).await;
 
+    // Each event wrote one row
     let network = "dev";
-    let zero_tx = "0x0000000000000000000000000000000000000000000000000000000000000000";
-    env.insert_event(&pg, network, 1, block1, zero_tx).await;
-    env.insert_event(&pg, network, 2, block2, zero_tx).await;
-    env.insert_block_hashes(&pg, network, block1, block2).await;
-
-    // Insert cross-chain derived rows: same block number but different networks
-    for net in &["dev", "other_network"] {
-        pg.execute(
-            "INSERT INTO test_schema.cross_stats \
-             (rindexer_block_number, network, total) VALUES ($1, $2, $3)",
-            &[&(block2 as i64), net, &rust_decimal::Decimal::from(1u64)],
-        )
-        .await
-        .unwrap();
+    let tx = |byte| format!("{:#x}", B256::repeat_byte(byte));
+    let events =
+        [(network, block1, tx(1)), (network, block2, tx(2)), ("other_network", block2, tx(3))];
+    for (event_network, block, tx_hash) in &events {
+        env.insert_event(&pg, event_network, 1, *block, tx_hash).await;
+        env.insert_ch_event(&ch, event_network, 1, *block, tx_hash).await;
+        let insert = format!(
+            "INSERT INTO test_schema.cross_stats (rindexer_block_number, rindexer_tx_hash) \
+             VALUES ({block}, '{tx_hash}')"
+        );
+        pg.batch_execute(&insert).await.unwrap();
+        ch.execute(&insert).await.unwrap();
     }
-    // This row at block1 should survive
-    pg.execute(
-        "INSERT INTO test_schema.cross_stats \
-         (rindexer_block_number, network, total) VALUES ($1, $2, $3)",
-        &[&(block1 as i64), &"dev", &rust_decimal::Decimal::from(1u64)],
-    )
-    .await
-    .unwrap();
+    env.insert_block_hashes(&pg, network, block1, block2).await;
+    env.insert_ch_block_hashes(&ch, network, block1, block2).await;
 
     trigger_reorg(&env.http, &env.rpc_url, 1).await;
 
@@ -1220,25 +1224,19 @@ async fn test_reorg_derived_table_cross_chain() {
     let rindexer_pg = env.rindexer_pg().await;
     let mut task_window = BlockChainWindow::try_new(256).unwrap();
 
-    task.execute(&mut task_window, Some(&rindexer_pg), None, None)
+    task.execute(&mut task_window, Some(&rindexer_pg), Some(&ch), None)
         .await
         .expect("cross-chain derived table reorg failed");
 
-    // cross_chain=true deletes ALL networks at block >= fork_point
-    let cross_count: i64 =
-        pg.query_one("SELECT count(*) FROM test_schema.cross_stats", &[]).await.unwrap().get(0);
-    assert_eq!(
-        cross_count, 1,
-        "cross_chain=true should delete rows for ALL networks at reorged blocks"
-    );
-
-    // The surviving row should be at block1
-    let surviving_block: i64 = pg
-        .query_one("SELECT rindexer_block_number FROM test_schema.cross_stats", &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(surviving_block, block1 as i64, "surviving row should be at block1");
+    // Only the row of the reorged event is gone, other_network was not reorged
+    for (tx_hash, expected) in [(tx(1), 1), (tx(2), 0), (tx(3), 1)] {
+        let count = format!(
+            "SELECT count(*) FROM test_schema.cross_stats WHERE rindexer_tx_hash = '{tx_hash}'"
+        );
+        let pg_count: i64 = pg.query_one(&count, &[]).await.unwrap().get(0);
+        let ch_count: u64 = ch.query_one(&count).await.unwrap();
+        assert_eq!((pg_count, ch_count), (expected, expected as u64), "rows of {tx_hash}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3187,6 +3185,109 @@ async fn test_reorg_journal_max_recalculation() {
         max_trade,
         rust_decimal::Decimal::from(100u64),
         "max_trade should be recalculated to 100"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test: Max action recalculated with the journal entries of other networks
+// (cross_chain=true)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_reorg_journal_max_recalculation_cross_chain() {
+    let env = TestEnv::new().await;
+    let pg = env.pg_client().await;
+    env.setup_base_tables(&pg).await;
+
+    // A cross-chain table has no `network` column
+    pg.batch_execute(
+        "CREATE TABLE IF NOT EXISTS test_schema.trade_stats (
+             trader CHAR(42) PRIMARY KEY,
+             max_trade NUMERIC NOT NULL DEFAULT 0,
+             rindexer_block_number BIGINT NOT NULL
+         );",
+    )
+    .await
+    .unwrap();
+
+    let (contract, _) = deploy_ping_pong(&env.http, &env.rpc_url, env.deployer).await;
+    let block1 = send_ping(&env.http, &env.rpc_url, env.deployer, contract, 1).await;
+    let block2 = send_ping(&env.http, &env.rpc_url, env.deployer, contract, 2).await;
+
+    let network = "dev";
+    let trader = format!("{:#x}", env.deployer);
+    let zero_tx = "0x0000000000000000000000000000000000000000000000000000000000000000";
+    env.insert_event(&pg, network, 1, block1, zero_tx).await;
+    env.insert_event(&pg, network, 2, block2, zero_tx).await;
+    env.insert_block_hashes(&pg, network, block1, block2).await;
+
+    pg.execute(
+        "INSERT INTO test_schema.trade_stats (trader, max_trade, rindexer_block_number) \
+         VALUES ($1, $2, $3)",
+        &[&trader.as_str(), &rust_decimal::Decimal::from(500u64), &(block2 as i64)],
+    )
+    .await
+    .unwrap();
+
+    let where_key = format!("trader={}", trader);
+    for (journal_network, block, value) in
+        [(network, block1, 100i64), (network, block2, 500), ("other_network", block2, 300)]
+    {
+        pg.execute(
+            "INSERT INTO rindexer_internal.derived_op_log \
+             (derived_table, network, where_key, column_name, value, block_number, tx_index, log_index) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[
+                &"test_schema.trade_stats", &journal_network, &where_key.as_str(), &"max_trade",
+                &rust_decimal::Decimal::from(value), &(block as i64), &0i32, &0i32,
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    trigger_reorg(&env.http, &env.rpc_url, 1).await;
+
+    let task = ReorgTask {
+        network: network.to_string(),
+        fork_point: block2,
+        detection_point: block2,
+        event_tables: vec![EventTableInfo::try_new(
+            "test_schema".to_string(),
+            "ping_pong_ping".to_string(),
+            "test_schema_ping".to_string(),
+            "test_indexer".to_string(),
+            "PingPong".to_string(),
+            "Ping".to_string(),
+        )
+        .unwrap()],
+        derived_tables: vec![DerivedTableInfo {
+            full_table_name: "test_schema.trade_stats".to_string(),
+            cross_chain: true,
+            rollback_ops: vec![],
+            journal_columns: vec![DerivedColumnJournal {
+                derived_column: "max_trade".to_string(),
+                action: SetAction::Max,
+                where_columns: vec!["trader".to_string()],
+            }],
+        }],
+        canonical_blocks: vec![],
+    };
+
+    let rindexer_pg = env.rindexer_pg().await;
+    let mut task_window = BlockChainWindow::try_new(256).unwrap();
+
+    task.execute(&mut task_window, Some(&rindexer_pg), None, None)
+        .await
+        .expect("cross-chain journal max recalc reorg task failed");
+
+    // Only the entry of dev at block2 (500) is deleted. MAX(100, 300) = 300.
+    let max_trade: rust_decimal::Decimal =
+        pg.query_one("SELECT max_trade FROM test_schema.trade_stats", &[]).await.unwrap().get(0);
+    assert_eq!(
+        max_trade,
+        rust_decimal::Decimal::from(300u64),
+        "max_trade should be recalculated to the value of other_network"
     );
 }
 
