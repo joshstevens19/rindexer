@@ -1,4 +1,4 @@
-use crate::manifest::core::Manifest;
+use crate::manifest::{core::Manifest, network::Network};
 
 /// Represents the action to take after diffing two manifests.
 #[derive(Debug)]
@@ -172,22 +172,24 @@ fn diff_networks(
                 *config_only = false;
             }
 
-            // Check for other config changes (block_poll_frequency, compute_units, etc.)
-            let other_changed = old_net.chain_id != new_net.chain_id
-                || format!("{:?}", old_net.block_poll_frequency)
-                    != format!("{:?}", new_net.block_poll_frequency)
-                || old_net.compute_units_per_second != new_net.compute_units_per_second
-                || format!("{:?}", old_net.max_block_range)
-                    != format!("{:?}", new_net.max_block_range)
-                || format!("{:?}", old_net.hypersync) != format!("{:?}", new_net.hypersync)
-                || old_net.shared_tip_logs != new_net.shared_tip_logs;
-
-            if other_changed {
+            // Every other network setting (chain_id, block_poll_frequency, reorg_handling,
+            // get_logs_settings, hypersync, ...) is compared through its serialized form, so a
+            // setting can't be left out of the comparison and silently ignored on reload.
+            if network_settings_without_rpc(old_net) != network_settings_without_rpc(new_net) {
                 changes.push(ManifestChange::NetworkConfigChanged(name.to_string()));
                 *config_only = false;
             }
         }
     }
+}
+
+/// A network's serialized settings, without `rpc` (compared on its own above).
+fn network_settings_without_rpc(network: &Network) -> serde_yaml::Value {
+    let mut settings = serde_yaml::to_value(network).unwrap_or_default();
+    if let Some(map) = settings.as_mapping_mut() {
+        map.remove("rpc");
+    }
+    settings
 }
 
 fn diff_contracts(
@@ -440,6 +442,7 @@ storage:
             .changes
             .iter()
             .any(|c| matches!(c, ManifestChange::NetworkRpcChanged(name) if name == "ethereum")));
+        assert!(!diff.changes.iter().any(|c| matches!(c, ManifestChange::NetworkConfigChanged(_))));
 
         if let ReloadAction::SelectiveRestart(plan) = &diff.action {
             assert!(plan.networks_to_reconnect.contains(&"ethereum".to_string()));
@@ -500,6 +503,43 @@ storage:
         assert!(diff.changes.iter().any(
             |c| matches!(c, ManifestChange::NetworkConfigChanged(name) if name == "ethereum")
         ));
+    }
+
+    /// Every network setting other than `rpc` must count as a network config change. These
+    /// used to be missing from the field-by-field comparison, so editing one of them while
+    /// `start --watch` was running was reported as "no meaningful changes" and never applied.
+    #[test]
+    fn test_every_network_setting_change_is_detected() {
+        let rpc_line = "rpc: https://eth.rpc.example.com";
+        for stanza in [
+            "reorg_handling:\n      enabled: false",
+            "reorg_handling:\n      window_size: 128",
+            "disable_logs_bloom_checks: true",
+            "multicall3_address: disabled",
+            "get_logs_settings:\n      address_filtering:\n        max_address_per_get_logs_request: 100",
+        ] {
+            let old = manifest_from_yaml(BASE_MANIFEST);
+            let new = manifest_from_yaml(
+                &BASE_MANIFEST.replace(rpc_line, &format!("{rpc_line}\n    {stanza}")),
+            );
+
+            for (from, to) in [(&old, &new), (&new, &old)] {
+                let diff = compute_diff(from, to);
+                assert!(
+                    diff.changes.iter().any(|c| matches!(
+                        c,
+                        ManifestChange::NetworkConfigChanged(name) if name == "ethereum"
+                    )),
+                    "`{stanza}` change not detected: {:?}",
+                    diff.changes
+                );
+                assert!(
+                    !diff.changes.iter().any(|c| matches!(c, ManifestChange::NetworkRpcChanged(_))),
+                    "`{stanza}` change must not be reported as an rpc change"
+                );
+                assert!(!matches!(diff.action, ReloadAction::NoChange), "`{stanza}`");
+            }
+        }
     }
 
     #[test]
