@@ -11,6 +11,7 @@
 - fix: Postgres now stores `int136[]` to `int256[]` event params, such as `deltas` in Balancer V2's `PoolBalanceChanged`. Before, Postgres refused the insert with `number of array dimensions (825241648) exceeds the maximum allowed (6)`, so none of these events was stored. `EthereumSqlTypeWrapper::VecU512`, for Rust projects that use it in their own queries, had the same bug
 - fix: no-code CSV rows now contain the `tx_index` and `log_index` that the header announces. Before, each row stopped at `network`, two fields short of the header. Rows already written are not repaired
 - fix: `bytes` and `bytes1` to `bytes31` columns of custom tables now store the bytes of the event param or view call result. Before, they stored Rust debug text such as `Bytes([202, 254])`. Rows already stored are not repaired
+- fix: a reorg on one network no longer deletes what other networks wrote in a custom table with `cross_chain: true`. Before, a table with only `insert` operations lost every row at or above the forked block number, whatever its network, and only the reorged network was indexed again. The journal that restores `set`, `max` and `min` columns lost the same entries. Rows already deleted are not restored
 
 ### Features
 -------------------------------------------------

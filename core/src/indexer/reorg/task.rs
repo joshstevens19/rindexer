@@ -1347,18 +1347,20 @@ impl ReorgTask {
 
             let network_filter = self.network_filter(dt.cross_chain);
 
-            // Delete journal entries in the reorg range
+            // Delete journal entries in the reorg range. They have a network even when
+            // the table is cross-chain, and other networks were not reorged.
             #[cfg(feature = "postgres")]
             let pg_delete = format!(
                 "DELETE FROM rindexer_internal.derived_op_log \
-                 WHERE derived_table = '{}' AND block_number >= {}{}",
-                dt.full_table_name, self.fork_point, network_filter,
+                 WHERE derived_table = '{}' AND block_number >= {} AND network = '{}'",
+                dt.full_table_name, self.fork_point, self.network,
             );
             #[cfg(feature = "clickhouse")]
             let ch_delete = format!(
                 "ALTER TABLE rindexer_internal.derived_op_log DELETE \
-                 WHERE derived_table = '{}' AND block_number >= {}{} SETTINGS mutations_sync = 1",
-                dt.full_table_name, self.fork_point, network_filter,
+                 WHERE derived_table = '{}' AND block_number >= {} AND network = '{}' \
+                 SETTINGS mutations_sync = 1",
+                dt.full_table_name, self.fork_point, self.network,
             );
 
             #[cfg(feature = "postgres")]
@@ -1503,6 +1505,61 @@ impl ReorgTask {
                         "CH: recalculated non-reversible column from journal"
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete the rows that the reorged events wrote in cross-chain tables which have no
+    /// value to restore. These tables have no `network` column, so the rows are found from
+    /// the raw events, and this must run before the rollback deletes them.
+    #[cfg(any(feature = "postgres", feature = "clickhouse"))]
+    async fn delete_cross_chain_rows(
+        &self,
+        #[cfg(feature = "postgres")] pg: Option<&PgTransaction<'_>>,
+        #[cfg(feature = "clickhouse")] ch: Option<&Arc<ClickhouseClient>>,
+    ) -> anyhow::Result<()> {
+        let reorged_events = self
+            .event_tables
+            .iter()
+            .map(|event_table| {
+                format!(
+                    "SELECT block_number, tx_hash FROM {} \
+                     WHERE network = '{}' AND block_number >= {} AND block_number <= {}",
+                    event_table.full_name, self.network, self.fork_point, self.detection_point,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+
+        for dt in &self.derived_tables {
+            if !dt.cross_chain || !dt.rollback_ops.is_empty() || !dt.journal_columns.is_empty() {
+                continue;
+            }
+
+            #[cfg(feature = "postgres")]
+            if let Some(pg) = pg {
+                pg.batch_execute(&format!(
+                    "DELETE FROM {} WHERE (rindexer_block_number, rindexer_tx_hash) IN ({})",
+                    dt.full_table_name, reorged_events,
+                ))
+                .await
+                .with_context(|| {
+                    format!("PostgreSQL: failed to delete reorged rows in {}", dt.full_table_name)
+                })?;
+            }
+            #[cfg(feature = "clickhouse")]
+            if let Some(ch) = ch {
+                ch.execute(&format!(
+                    "ALTER TABLE {} DELETE \
+                     WHERE (rindexer_block_number, rindexer_tx_hash) IN ({}) \
+                     SETTINGS mutations_sync = 1",
+                    dt.full_table_name, reorged_events,
+                ))
+                .await
+                .with_context(|| {
+                    format!("ClickHouse: failed to delete reorged rows in {}", dt.full_table_name)
+                })?;
             }
         }
         Ok(())
@@ -1654,6 +1711,14 @@ impl ReorgTask {
             #[cfg(feature = "postgres")]
             let pg = pg_transaction.as_ref();
 
+            self.delete_cross_chain_rows(
+                #[cfg(feature = "postgres")]
+                pg,
+                #[cfg(feature = "clickhouse")]
+                clickhouse,
+            )
+            .await?;
+
             let reversal_snapshots = self
                 .snapshot_for_reversal(
                     #[cfg(feature = "postgres")]
@@ -1745,7 +1810,7 @@ clickhouse)
                 .context("Journal recalculation failed")?;
 
             for dt in &self.derived_tables {
-                if !dt.rollback_ops.is_empty() || !dt.journal_columns.is_empty() {
+                if dt.cross_chain || !dt.rollback_ops.is_empty() || !dt.journal_columns.is_empty() {
                     continue;
                 }
                 let network_filter = self.network_filter(dt.cross_chain);
