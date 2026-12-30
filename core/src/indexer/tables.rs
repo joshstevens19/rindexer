@@ -150,14 +150,11 @@ use crate::database::clickhouse::{
     client::ClickhouseClient,
 };
 #[cfg(feature = "postgres")]
-use crate::database::{
-    generate::generate_indexer_contract_schema_name,
-    postgres::{
-        batch_operations::execute_dynamic_batch_operation,
-        client::{pg_error_to_string, PostgresClient},
-        generate::{generate_internal_event_table_name, generate_table_op_claim_table_sql},
-        write_mode::PgWriteMode,
-    },
+use crate::database::postgres::{
+    batch_operations::execute_dynamic_batch_operation,
+    client::{pg_error_to_string, PostgresClient},
+    generate::generate_table_op_claim_table_sql,
+    write_mode::PgWriteMode,
 };
 use crate::{
     adaptive_concurrency::ADAPTIVE_CONCURRENCY,
@@ -193,52 +190,6 @@ use tokio::sync::RwLock;
 #[cfg(feature = "postgres")]
 use tokio_postgres::Transaction as PgTransaction;
 use tracing::{debug, info, warn};
-
-/// Configuration for tracking and checkpointing progress during table operations.
-#[derive(Clone)]
-pub struct ProgressCheckpointConfig {
-    pub indexer_name: String,
-    pub contract_name: String,
-    pub event_name: String,
-    #[cfg(feature = "postgres")]
-    pub postgres: Option<Arc<PostgresClient>>,
-}
-
-impl ProgressCheckpointConfig {
-    pub fn new(
-        indexer_name: String,
-        contract_name: String,
-        event_name: String,
-        #[cfg(feature = "postgres")] postgres: Option<Arc<PostgresClient>>,
-    ) -> Self {
-        Self {
-            indexer_name,
-            contract_name,
-            event_name,
-            #[cfg(feature = "postgres")]
-            postgres,
-        }
-    }
-
-    /// Save the last synced block for a specific network.
-    /// Only updates if the new block is higher than the current value.
-    pub async fn checkpoint(&self, network: &str, block_number: u64) {
-        #[cfg(feature = "postgres")]
-        if let Some(postgres) = &self.postgres {
-            let schema =
-                generate_indexer_contract_schema_name(&self.indexer_name, &self.contract_name);
-            let table_name = generate_internal_event_table_name(&schema, &self.event_name);
-            let query = format!(
-                "UPDATE rindexer_internal.{table_name} SET last_synced_block = {block_number} WHERE network = '{network}' AND {block_number} > last_synced_block"
-            );
-            if let Err(e) = postgres.batch_execute(&query).await {
-                warn!("Failed to checkpoint progress at block {}: {:?}", block_number, e);
-            } else {
-                info!("Checkpointed {}::{} at block {}", self.event_name, network, block_number);
-            }
-        }
-    }
-}
 
 /// Cache key type for view calls: (network, contract_address, calldata, block_number).
 type ViewCallCacheKey = (String, Address, Bytes, u64);
@@ -3645,8 +3596,9 @@ pub(crate) struct PreparedOperation<'t> {
     pub(crate) rows: Vec<TableRowData>,
     /// SQL condition for `@table` references, evaluated by the database at apply time.
     pub(crate) sql_condition: Option<String>,
-    /// Highest block number per network among `rows`, for the shutdown checkpoint.
-    pub(crate) batch_max_blocks: HashMap<String, u64>,
+    /// Position of the operation in the manifest table, the same in every batch: the claims
+    /// are keyed on it.
+    pub(crate) ordinal: i32,
 }
 
 /// Every operation of a batch that produced rows, in manifest order.
@@ -3736,10 +3688,8 @@ pub(crate) async fn prepare_table_operations<'t>(
             continue;
         };
 
-        for operation in &event_mapping.operations {
+        for (ordinal, operation) in event_mapping.operations.iter().enumerate() {
             let mut rows_to_process: Vec<TableRowData> = Vec::new();
-            // Track max block per network for this batch of rows
-            let mut batch_max_blocks: HashMap<String, u64> = HashMap::new();
 
             // Check if condition has @table references - push to SQL instead of Rust evaluation
             let (should_filter_in_rust, sql_condition) =
@@ -3912,15 +3862,6 @@ pub(crate) async fn prepare_table_operations<'t>(
                             log_index: tx_metadata.log_index.to::<u64>() as i64,
                             block_number: tx_metadata.block_number as i64,
                         });
-                        // Track max block for this batch
-                        batch_max_blocks
-                            .entry(network.clone())
-                            .and_modify(|max| {
-                                if tx_metadata.block_number > *max {
-                                    *max = tx_metadata.block_number;
-                                }
-                            })
-                            .or_insert(tx_metadata.block_number);
                     }
                 } // end for expanded_log_params
             }
@@ -3934,7 +3875,7 @@ pub(crate) async fn prepare_table_operations<'t>(
                 operation,
                 rows: rows_to_process,
                 sql_condition,
-                batch_max_blocks,
+                ordinal: i32::try_from(ordinal).unwrap_or(i32::MAX),
             });
         }
     }
@@ -3944,19 +3885,17 @@ pub(crate) async fn prepare_table_operations<'t>(
 
 /// Writes prepared operations to the configured databases.
 ///
-/// `Eager` keeps the per-operation commit: each operation runs in its own
-/// transaction(s), the reorg journal is best-effort autocommit, and a shutdown
-/// detected between operations checkpoints the last block written (when
-/// `checkpoint_config` is set) before returning `Err("Shutdown requested")`.
+/// `Eager` commits each operation on its own.
 ///
-/// `Tx` stages every statement in the caller's open transaction: no shutdown checks,
-/// no checkpoints and no ClickHouse (both are rejected with `Err`); the caller commits
-/// or drops the transaction.
+/// `Tx` stages every statement in the caller's open transaction, without ClickHouse
+/// (rejected with `Err`); the caller commits or drops the transaction.
+///
+/// Neither checks for a shutdown: stopping between two operations would leave the batch
+/// half applied.
 pub(crate) async fn apply_table_operations(
     prepared: &PreparedTableOps<'_>,
     #[cfg(feature = "postgres")] pg: Option<PgWriteMode<'_>>,
     #[cfg(feature = "clickhouse")] clickhouse: Option<Arc<ClickhouseClient>>,
-    checkpoint_config: Option<&ProgressCheckpointConfig>,
 ) -> Result<(), String> {
     #[cfg(feature = "postgres")]
     let postgres = match pg {
@@ -3965,40 +3904,13 @@ pub(crate) async fn apply_table_operations(
             if clickhouse.is_some() {
                 return Err("apply_table_operations: ClickHouse operations cannot join a Postgres transaction".to_string());
             }
-            if checkpoint_config.is_some() {
-                return Err("apply_table_operations: shutdown checkpoints are not allowed inside a Postgres transaction".to_string());
-            }
             return apply_table_operations_in_tx(prepared, tx).await;
         }
         Some(PgWriteMode::Eager(postgres)) => Some(postgres),
         None => None,
     };
 
-    // Track the max block number written per network - used for checkpointing on shutdown
-    let mut max_block_written_per_network: HashMap<String, u64> = HashMap::new();
-
-    for (op_index, op) in prepared.ops.iter().enumerate() {
-        // Check for shutdown before each operation
-        if !is_running() {
-            // Only checkpoint if we've actually written data to the database
-            if !max_block_written_per_network.is_empty() {
-                if let Some(checkpoint) = checkpoint_config {
-                    for (network, max_block) in &max_block_written_per_network {
-                        info!(
-                            "Shutdown - checkpointing block {} for {} (last block written)",
-                            max_block, network
-                        );
-                        checkpoint.checkpoint(network, *max_block).await;
-                    }
-                }
-            } else {
-                info!(
-                    "Shutdown during table processing - no data written yet, skipping checkpoint"
-                );
-            }
-            return Err("Shutdown requested".to_string());
-        }
-
+    for op in &prepared.ops {
         // Execute the operation
         #[cfg(feature = "postgres")]
         if let Some(postgres) = postgres {
@@ -4012,7 +3924,7 @@ pub(crate) async fn apply_table_operations(
                 op.operation,
                 &op.rows,
                 op.sql_condition.as_deref(),
-                i32::try_from(op_index).unwrap_or(i32::MAX),
+                op.ordinal,
             )
             .await?;
         }
@@ -4037,18 +3949,6 @@ pub(crate) async fn apply_table_operations(
             )
             .await;
         }
-
-        // DB write succeeded - update max blocks written tracker
-        for (network, block) in &op.batch_max_blocks {
-            max_block_written_per_network
-                .entry(network.clone())
-                .and_modify(|max| {
-                    if *block > *max {
-                        *max = *block;
-                    }
-                })
-                .or_insert(*block);
-        }
     }
 
     Ok(())
@@ -4060,7 +3960,7 @@ async fn apply_table_operations_in_tx(
     prepared: &PreparedTableOps<'_>,
     tx: &PgTransaction<'_>,
 ) -> Result<(), String> {
-    for (op_index, op) in prepared.ops.iter().enumerate() {
+    for op in &prepared.ops {
         // Journaling of fresh rows happens inside execute, on this same
         // transaction, so a claim that skips a retried log also skips the journal.
         execute_postgres_operation(
@@ -4070,7 +3970,7 @@ async fn apply_table_operations_in_tx(
             op.operation,
             &op.rows,
             op.sql_condition.as_deref(),
-            i32::try_from(op_index).unwrap_or(i32::MAX),
+            op.ordinal,
         )
         .await?;
     }
@@ -4090,7 +3990,6 @@ async fn apply_table_operations_in_tx(
 /// * `providers` - RPC providers for view calls (keyed by network name)
 /// * `constants` - User-defined constants from the manifest (can be network-scoped)
 /// * `multicall_addresses` - Custom Multicall3 addresses per network (None = use default address)
-/// * `checkpoint_config` - Optional config for checkpointing progress on shutdown
 #[allow(clippy::too_many_arguments)]
 pub async fn process_table_operations(
     tables: &[TableRuntime],
@@ -4101,7 +4000,6 @@ pub async fn process_table_operations(
     providers: Arc<HashMap<String, Arc<dyn ChainProvider>>>,
     constants: &Constants,
     multicall_addresses: &HashMap<String, Option<String>>,
-    checkpoint_config: Option<&ProgressCheckpointConfig>,
 ) -> Result<(), String> {
     let prepared = prepare_table_operations(
         tables,
@@ -4119,7 +4017,6 @@ pub async fn process_table_operations(
         postgres.as_deref().map(PgWriteMode::Eager),
         #[cfg(feature = "clickhouse")]
         clickhouse,
-        checkpoint_config,
     )
     .await
 }

@@ -525,7 +525,6 @@ async fn stage_in_tx(
         Some(PgWriteMode::Tx(tx)),
         #[cfg(feature = "clickhouse")]
         None,
-        None,
     )
     .await?;
     PostgresClient::insert_bulk_with_cursor_in(
@@ -729,6 +728,29 @@ impl Harness {
             events,
             &self.raw_table,
             &self.cursor(to_block(events)),
+        )
+        .await
+    }
+
+    /// The table operations of one batch on the legacy arm, each in its own commit.
+    async fn run_eager(
+        &self,
+        tables: &[TableRuntime],
+        event_name: &str,
+        events: &[EventData],
+    ) -> Result<(), String> {
+        let providers: Arc<HashMap<String, Arc<dyn ChainProvider>>> = Arc::new(HashMap::new());
+        process_table_operations(
+            tables,
+            event_name,
+            events,
+            #[cfg(feature = "postgres")]
+            Some(self.client.clone()),
+            #[cfg(feature = "clickhouse")]
+            None,
+            providers,
+            &Constants::new(),
+            &HashMap::new(),
         )
         .await
     }
@@ -1192,6 +1214,69 @@ async fn shutdown_flag_blocks_prepare_and_apply_tx_has_no_check() {
     assert_eq!(harness.cursor_block().await, Some(to_block(&events) as i64));
 }
 
+/// On the legacy arm the cursor moves after the table operations. A process killed in
+/// between fetches the same logs again, in a batch with later ones: each operation must
+/// still find its claims there. The burn has no row for the credit operation.
+#[tokio::test]
+async fn logs_replayed_in_a_larger_batch_apply_once() {
+    let harness = Harness::start("replay", "Transfer", None).await;
+    let balances = harness.runtime(two_op_balances_table("balances"));
+    harness.create_table(&balances).await;
+    let table = balances.full_table_name.clone();
+    let tables = [balances];
+
+    let transfers = [(0xB1, 0, 5), (0xA1, 0xC1, 10)];
+    let events = transfer_events(BASE_BLOCK, &transfers);
+    harness.run_eager(&tables, "Transfer", &events[..1]).await.expect("the burn alone");
+    harness.run_eager(&tables, "Transfer", &events).await.expect("the burn again, with more");
+
+    assert_eq!(harness.holder_balances(&table).await, fold_transfers(&transfers));
+}
+
+/// A shutdown that arrives between two operations of the legacy arm must not leave the
+/// batch half applied.
+#[tokio::test]
+async fn shutdown_between_operations_applies_the_whole_batch() {
+    let harness = Harness::start("stopped", "Transfer", None).await;
+    let balances = harness.runtime(two_op_balances_table("balances"));
+    harness.create_table(&balances).await;
+    let table = balances.full_table_name.clone();
+
+    // Hold each operation long enough for the shutdown to arrive during the first one.
+    harness
+        .client
+        .batch_execute(&format!(
+            r#"CREATE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN
+                   PERFORM pg_sleep(2);
+                   RETURN NULL;
+               END $$;
+               CREATE TRIGGER hold AFTER INSERT ON {table}
+                   FOR EACH STATEMENT EXECUTE FUNCTION hold();"#
+        ))
+        .await
+        .expect("failed to install the holding trigger");
+
+    let _guard = TEST_DATABASE_URL_LOCK.lock().await;
+    let _reset = ShutdownFlagReset;
+    let tables = [balances];
+    let events = transfer_events(BASE_BLOCK, &TRANSFERS);
+    let stop = async {
+        while harness.count("pg_stat_activity WHERE wait_event = 'PgSleep'").await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        initiate_shutdown().await;
+    };
+    let (result, stopped) = tokio::join!(
+        harness.run_eager(&tables, "Transfer", &events),
+        tokio::time::timeout(Duration::from_secs(20), stop)
+    );
+    stopped.expect("the shutdown must arrive while an operation runs");
+
+    assert_eq!(harness.holder_balances(&table).await, fold_transfers(&TRANSFERS));
+    result.expect("the cursor only moves when the batch reports success");
+}
+
 /// A3: table rows, raw rows, cursor and reorg journal are one unit. With the seeded
 /// cursor row missing the cursor write fails after everything else was staged and all
 /// four are absent; with the row back all four land in one commit.
@@ -1628,22 +1713,10 @@ async fn legacy_eager_path_matches_atomic_balances() {
         .await
         .expect("the atomic batch must commit");
 
-    let providers: Arc<HashMap<String, Arc<dyn ChainProvider>>> = Arc::new(HashMap::new());
-    process_table_operations(
-        std::slice::from_ref(&eager),
-        "Transfer",
-        &events,
-        #[cfg(feature = "postgres")]
-        Some(harness.client.clone()),
-        #[cfg(feature = "clickhouse")]
-        None,
-        providers,
-        &Constants::new(),
-        &HashMap::new(),
-        None,
-    )
-    .await
-    .expect("the legacy eager path must succeed");
+    harness
+        .run_eager(std::slice::from_ref(&eager), "Transfer", &events)
+        .await
+        .expect("the legacy eager path must succeed");
 
     let atomic_balances = harness.holder_balances(&atomic.full_table_name).await;
     let eager_balances = harness.holder_balances(&eager.full_table_name).await;
@@ -1680,21 +1753,7 @@ async fn dropped_tables_are_filled_again() {
             .await
             .expect("failed to drop the tables of the project");
         harness.create_table(&tables[0]).await;
-        process_table_operations(
-            &tables,
-            "Transfer",
-            &events,
-            #[cfg(feature = "postgres")]
-            Some(harness.client.clone()),
-            #[cfg(feature = "clickhouse")]
-            None,
-            Arc::new(HashMap::new()),
-            &Constants::new(),
-            &HashMap::new(),
-            None,
-        )
-        .await
-        .expect("the tables must be written");
+        harness.run_eager(&tables, "Transfer", &events).await.expect("the tables must be written");
 
         for table in &tables {
             assert_eq!(

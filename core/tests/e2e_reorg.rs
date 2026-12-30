@@ -3934,7 +3934,6 @@ events:
         Arc::new(HashMap::new()),
         &HashMap::new(),
         &HashMap::new(),
-        None,
     )
     .await
     .unwrap();
