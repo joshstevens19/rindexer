@@ -15,6 +15,8 @@
 - fix: `bytes` and `bytes1` to `bytes31` columns of custom tables now store the bytes of the event param or view call result. Before, they stored Rust debug text such as `Bytes([202, 254])`. Rows already stored are not repaired
 - fix: a reorg on one network no longer deletes what other networks wrote in a custom table with `cross_chain: true`. Before, a table with only `insert` operations lost every row at or above the forked block number, whatever its network, and only the reorged network was indexed again. The journal that restores `set`, `max` and `min` columns lost the same entries. Rows already deleted are not restored
 
+- fix: streams no longer publish a message with an empty `event_data` when `conditions` match none of the events. Before, webhooks, SNS, RabbitMQ, Kafka, Redis and Cloudflare Queues got one for every block whose events were all filtered out, and also one ahead of a single event larger than 75 KB
+
 ### Features
 -------------------------------------------------
 
