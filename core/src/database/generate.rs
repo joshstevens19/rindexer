@@ -591,10 +591,25 @@ pub fn drop_tables_for_indexer_sql(project_path: &Path, indexer: &Indexer) -> Co
 
     sql.push_str("DROP TABLE IF EXISTS rindexer_internal.latest_block;");
 
+    // Shared by every project of the database, and missing before the first run
+    sql.push_str(&generate_table_op_claim_table_sql());
+    sql.push_str(&generate_derived_op_log_table_sql());
+
     for contract in &indexer.contracts {
         let contract_name = contract.before_modify_name_if_filter_readonly();
         let schema_name = generate_indexer_contract_schema_name(&indexer.name, &contract_name);
         sql.push_str(format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE;").as_str());
+
+        // drop the claims and the reorg journal of the custom tables: a claim left behind
+        // would stop the next run from applying the same log to the new table
+        for table in ["table_op_claim", "derived_op_log"] {
+            sql.push_str(
+                format!(
+                    "DELETE FROM rindexer_internal.{table} WHERE split_part(derived_table, '.', 1) = '{schema_name}';"
+                )
+                .as_str(),
+            );
+        }
 
         // drop last synced blocks for contracts
         let abi_items = ABIItem::read_abi_items(project_path, contract);
