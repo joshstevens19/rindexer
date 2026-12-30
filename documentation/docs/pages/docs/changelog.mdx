@@ -6,6 +6,8 @@
 ### Bug fixes
 -------------------------------------------------
 
+- fix: streams no longer publish a message with an empty `event_data` when `conditions` match none of the events. Before, webhooks, SNS, RabbitMQ, Kafka, Redis and Cloudflare Queues got one for every block whose events were all filtered out, and also one ahead of a single event larger than 75 KB
+
 ### Features
 -------------------------------------------------
 
