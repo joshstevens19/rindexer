@@ -476,10 +476,12 @@ pub struct TraceProcessingConfig {
 }
 
 impl TraceProcessingConfig {
-    pub async fn trigger_event(&self, fn_data: Vec<TraceResult>) {
+    pub async fn trigger_event(&self, fn_data: Vec<TraceResult>) -> Result<(), String> {
         // Trigger events for all registered events in this network's registry
         for event in &self.registry.events {
-            let _ = self.registry.trigger_event(&event.id, fn_data.clone()).await;
+            self.registry.trigger_event(&event.id, fn_data.clone()).await?;
         }
+
+        Ok(())
     }
 }

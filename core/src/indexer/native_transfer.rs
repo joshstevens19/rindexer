@@ -567,18 +567,24 @@ pub async fn native_transfer_block_consumer(
             TraceResult::new_block(b, network_name, provider.chain().id(), from_block, to_block)
         })
         .collect::<Vec<_>>();
-    config.trigger_event(blocks).await;
+    let mut result = config.trigger_event(blocks).await;
 
-    if !native_transfers.is_empty() {
-        config.trigger_event(native_transfers).await;
+    if result.is_ok() && !native_transfers.is_empty() {
+        result = config.trigger_event(native_transfers).await;
     }
 
-    evm_trace_update_progress_and_last_synced_task(
-        config.clone(),
-        to_block,
-        indexing_event_processed,
-    )
-    .await;
+    if result.is_ok() {
+        evm_trace_update_progress_and_last_synced_task(
+            config.clone(),
+            to_block,
+            indexing_event_processed,
+        )
+        .await;
+    } else {
+        // Callbacks only fail on shutdown. The cursor stays where it is, so that the next run
+        // fetches these blocks again.
+        indexing_event_processed();
+    }
 
     Ok(())
 }
@@ -667,11 +673,12 @@ pub async fn native_transfer_block_consumer_debug(
     let _writer_guard = writer_barrier.read().await;
 
     indexing_event_processing();
-    if !native_transfers.is_empty() {
-        config.trigger_event(native_transfers).await;
+    if config.trigger_event(native_transfers).await.is_ok() {
+        evm_trace_update_progress_and_last_synced_task(config, to_block, indexing_event_processed)
+            .await;
+    } else {
+        indexing_event_processed();
     }
-    evm_trace_update_progress_and_last_synced_task(config, to_block, indexing_event_processed)
-        .await;
 
     Ok(())
 }
@@ -992,6 +999,58 @@ mod tests {
             native_transfer_block_consumer(provider, &[U64::from(42)], "ethereum", &config).await;
 
         assert!(result.is_ok(), "Consumer should succeed when a native transfer block is present");
+    }
+
+    /// A shutdown refuses the callbacks of a batch that is already fetched. The next run must
+    /// fetch these blocks again, so the cursor has to stay before them.
+    #[tokio::test]
+    async fn shutdown_does_not_move_the_cursor_past_refused_blocks() {
+        use crate::{
+            event::{
+                callback_registry::TraceCallbackRegistryInformation,
+                contract_setup::TraceInformation,
+            },
+            system_state::{_test_reset_shutdown_flag, initiate_shutdown},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = (*make_trace_config_async().await).clone();
+        config.project_path = directory.path().to_path_buf();
+        config.stream_last_synced_block_file_path = Some("streams".to_string());
+        config.registry = Arc::new(TraceCallbackRegistry {
+            events: vec![TraceCallbackRegistryInformation {
+                id: config.id.clone(),
+                indexer_name: config.indexer_name.clone(),
+                event_name: EVENT_NAME.to_string(),
+                contract_name: NATIVE_TRANSFER_CONTRACT_NAME.to_string(),
+                trace_information: TraceInformation {
+                    name: EVENT_NAME.to_string(),
+                    details: vec![],
+                    reorg_safe_distance: None,
+                },
+                callback: Arc::new(|_| Box::pin(async { Ok(()) })),
+                tables: Arc::new(vec![]),
+                streams_clients: Arc::new(None),
+            }],
+            on_reorg: vec![],
+        });
+        let config = Arc::new(config);
+        let cursor = directory
+            .path()
+            .join("streams/EvmTraces/last-synced-blocks/evmtraces-ethereum-nativetransfer.txt");
+        let block = make_block_with_native_transfer(42, Address::ZERO, Address::ZERO, U256::ONE);
+        let provider = Arc::new(MockChainProvider::new(1).with_blocks(vec![block]));
+        let blocks = [U64::from(42)];
+
+        initiate_shutdown().await;
+        let stopped =
+            native_transfer_block_consumer(provider.clone(), &blocks, "ethereum", &config).await;
+        _test_reset_shutdown_flag();
+        stopped.unwrap();
+        assert!(!cursor.exists(), "the refused blocks must not count as synced");
+
+        native_transfer_block_consumer(provider, &blocks, "ethereum", &config).await.unwrap();
+        assert_eq!(std::fs::read_to_string(cursor).unwrap(), "42");
     }
 
     #[test]
