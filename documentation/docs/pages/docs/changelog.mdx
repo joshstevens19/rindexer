@@ -2,6 +2,7 @@
 
 ### Breaking changes
 -------------------------------------------------
+- breaking: custom table `bytes` and `bytes1` to `bytes31` columns now store the actual bytes of event params and view call results instead of Rust debug text. Rows already stored keep the old debug text. If a custom table uses one of these columns in `where`, old rows no longer match new events (upserts create duplicate rows, updates and deletes miss old rows), so re-index those tables. Consumers that parsed the old format also need updating ([#565](https://github.com/joshstevens19/rindexer/pull/565))
 
 ### Bug fixes
 -------------------------------------------------
