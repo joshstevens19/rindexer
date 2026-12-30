@@ -372,7 +372,10 @@ pub async fn detect_schema_changes(
             {
                 let expected_pk = get_expected_pk_columns(table);
 
-                if current_pk.columns != expected_pk {
+                // `where` is a map: the order of its columns changes from one start to the next
+                if current_pk.columns.iter().collect::<HashSet<_>>()
+                    != expected_pk.iter().collect::<HashSet<_>>()
+                {
                     changes.push(SchemaChange::ChangePrimaryKey {
                         table_full_name: table_full_name.clone(),
                         current_pk_columns: current_pk.columns,
