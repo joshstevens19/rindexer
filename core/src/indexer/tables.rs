@@ -4063,6 +4063,7 @@ pub(crate) async fn apply_table_operations(
             journal_non_reversible_ops_clickhouse(
                 clickhouse,
                 &op.table.full_table_name,
+                &op.table.table,
                 op.operation,
                 &op.rows,
             )
@@ -4536,7 +4537,7 @@ async fn execute_postgres_operation(
     )
     .await?;
 
-    journal_non_reversible_ops_in_tx(tx, table_name, operation, &fresh_rows).await?;
+    journal_non_reversible_ops_in_tx(tx, table_name, table_def, operation, &fresh_rows).await?;
 
     let op_label = match operation.operation_type {
         OperationType::Upsert => "UPSERT",
@@ -5010,6 +5011,7 @@ fn extract_row_metadata(row: &TableRowData) -> Option<(u64, u64, u64)> {
 /// Returns a list of SQL VALUES tuples ready to be joined into a batch INSERT.
 fn collect_journal_values(
     derived_table: &str,
+    table_def: &Table,
     operation: &TableOperation,
     rows: &[TableRowData],
     escape_quote: &str,
@@ -5035,6 +5037,9 @@ fn collect_journal_values(
             if let Some(v) = row.columns.get(col.as_str()) {
                 where_clauses.push(format!("{}={}", col, format_wrapper_for_sql(v)));
             }
+        }
+        if table_def.is_single_row() {
+            where_clauses.push(format!("{}=1", injected_columns::RINDEXER_ID));
         }
         if where_clauses.is_empty() {
             continue;
@@ -5070,10 +5075,11 @@ fn collect_journal_values(
 #[cfg(feature = "postgres")]
 fn build_journal_sql(
     derived_table: &str,
+    table_def: &Table,
     operation: &TableOperation,
     rows: &[TableRowData],
 ) -> Option<String> {
-    let values = collect_journal_values(derived_table, operation, rows, "''");
+    let values = collect_journal_values(derived_table, table_def, operation, rows, "''");
     if values.is_empty() {
         return None;
     }
@@ -5099,10 +5105,11 @@ fn build_journal_sql(
 async fn journal_non_reversible_ops_in_tx(
     tx: &PgTransaction<'_>,
     derived_table: &str,
+    table_def: &Table,
     operation: &TableOperation,
     rows: &[TableRowData],
 ) -> Result<(), String> {
-    let Some(sql) = build_journal_sql(derived_table, operation, rows) else {
+    let Some(sql) = build_journal_sql(derived_table, table_def, operation, rows) else {
         return Ok(());
     };
 
@@ -5125,10 +5132,11 @@ async fn journal_non_reversible_ops_in_tx(
 async fn journal_non_reversible_ops_clickhouse(
     clickhouse: &ClickhouseClient,
     derived_table: &str,
+    table_def: &Table,
     operation: &TableOperation,
     rows: &[TableRowData],
 ) {
-    let values = collect_journal_values(derived_table, operation, rows, "\\'");
+    let values = collect_journal_values(derived_table, table_def, operation, rows, "\\'");
     if values.is_empty() {
         return;
     }
