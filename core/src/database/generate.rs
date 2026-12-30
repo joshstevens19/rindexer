@@ -186,7 +186,7 @@ pub enum GenerateTablesForIndexerSqlError {
 }
 
 /// Generate SQL for custom tables
-fn generate_tables_sql(
+pub(crate) fn generate_tables_sql(
     tables: &[Table],
     contract_name: &str,
     schema_name: &str,
@@ -250,6 +250,8 @@ fn generate_tables_sql(
             // For insert-only tables, add auto-incrementing ID column
             if table.is_insert_only() {
                 columns.push(format!("\"{}\" BIGSERIAL", injected_columns::RINDEXER_ID));
+            } else if table.is_single_row() {
+                columns.push(format!("\"{}\" BIGINT DEFAULT 1", injected_columns::RINDEXER_ID));
             }
 
             // Build primary key constraint
@@ -258,9 +260,9 @@ fn generate_tables_sql(
                 primary_keys.push("network".to_string());
             }
 
-            // For insert-only tables, use auto-incrementing rindexer_id as PK
+            // For insert-only and single-row tables, use rindexer_id as PK
             // For other tables, use the where clause columns as PK
-            if table.is_insert_only() {
+            if table.is_insert_only() || table.is_single_row() {
                 primary_keys.push(format!("\"{}\"", injected_columns::RINDEXER_ID));
             } else {
                 for pk_col in table.primary_key_columns() {

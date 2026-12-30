@@ -1457,18 +1457,19 @@ impl ReorgTask {
                         format!("network = '{}'", self.network)
                     };
 
-                    let ch_where_key_expr = Self::journal_where_key_concat_ch(&jc.where_columns);
+                    let ch_entries = format!(
+                        "FROM rindexer_internal.derived_op_log \
+                         WHERE derived_table = '{}' AND column_name = '{}' AND where_key = {}{}",
+                        dt.full_table_name,
+                        jc.derived_column,
+                        Self::journal_where_key_concat_ch(&jc.where_columns),
+                        network_filter,
+                    );
 
                     let ch_subquery = if matches!(jc.action, SetAction::Set) {
                         format!(
-                            "(SELECT value FROM rindexer_internal.derived_op_log \
-                             WHERE derived_table = '{}' AND column_name = '{}' \
-                             AND where_key = {} {} \
-                             ORDER BY block_number DESC, tx_index DESC, log_index DESC LIMIT 1)",
-                            dt.full_table_name,
-                            jc.derived_column,
-                            ch_where_key_expr,
-                            network_filter,
+                            "(SELECT value {ch_entries} \
+                             ORDER BY block_number DESC, tx_index DESC, log_index DESC LIMIT 1)"
                         )
                     } else {
                         let agg_fn = match jc.action {
@@ -1476,21 +1477,14 @@ impl ReorgTask {
                             SetAction::Min => "min(value)",
                             _ => continue,
                         };
-                        format!(
-                            "(SELECT {} FROM rindexer_internal.derived_op_log \
-                             WHERE derived_table = '{}' AND column_name = '{}' \
-                             AND where_key = {}{})",
-                            agg_fn,
-                            dt.full_table_name,
-                            jc.derived_column,
-                            ch_where_key_expr,
-                            network_filter,
-                        )
+                        format!("(SELECT {agg_fn} {ch_entries})")
                     };
 
+                    // Without any entry the subquery is NULL or 0, so the value stays as it is
                     let ch_update = format!(
-                        "ALTER TABLE {} UPDATE {} = {} WHERE {} SETTINGS mutations_sync = 1",
-                        dt.full_table_name, jc.derived_column, ch_subquery, ch_network,
+                        "ALTER TABLE {} UPDATE {} = {} WHERE {} AND (SELECT count() {}) > 0 \
+                         SETTINGS mutations_sync = 1",
+                        dt.full_table_name, jc.derived_column, ch_subquery, ch_network, ch_entries,
                     );
 
                     ch.execute(&ch_update).await.with_context(|| {
@@ -1593,8 +1587,14 @@ impl ReorgTask {
     /// from table columns using `concat()`.
     #[cfg(feature = "clickhouse")]
     fn journal_where_key_concat_ch(where_columns: &[String]) -> String {
+        use crate::manifest::contract::injected_columns::RINDEXER_ID;
+
         if where_columns.is_empty() {
             return "network".to_string();
+        }
+        // Only the Postgres tables have this column, which is always 1
+        if where_columns == [RINDEXER_ID] {
+            return format!("'{RINDEXER_ID}=1'");
         }
         let parts: Vec<String> = where_columns
             .iter()

@@ -11,7 +11,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use alloy::primitives::{Address, B256};
+use alloy::dyn_abi::DynSolValue;
+use alloy::primitives::{Address, B256, U256};
 use reqwest::Client as HttpClient;
 use rindexer::event::callback_registry::{EventCallbackRegistry, ReorgNotification};
 use rindexer::indexer::reorg::{
@@ -22,8 +23,10 @@ use rindexer::indexer::reorg::{
     },
     window::{BlockChainWindow, ParentValidation},
 };
-use rindexer::manifest::contract::{ColumnType, IterateBinding, SetAction};
+use rindexer::indexer::tables::{process_table_operations, TableRuntime, TxMetadata};
+use rindexer::manifest::contract::{ColumnType, IterateBinding, SetAction, Table};
 use rindexer::ClickhouseClient;
+use rindexer::LogParam;
 use rindexer::PostgresClient;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
@@ -3854,6 +3857,134 @@ async fn test_reorg_reversal_uninvolved_row_unchanged() {
         rust_decimal::Decimal::from(999u64),
         "uninvolved user balance should be unchanged"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test: Set/Max/Min recalculated from the ClickHouse journal in a table with one
+// row for all networks (global=true and cross_chain=true)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_reorg_clickhouse_journal_recalculation_single_row() {
+    let env = TestEnv::new().await;
+    let ch = env.rindexer_ch().await;
+    env.setup_ch_tables(&ch).await;
+
+    let table: Table = serde_yaml::from_str(
+        r#"
+name: ping_values
+database: test_schema
+cross_chain: true
+global: true
+columns:
+  - { name: last_value, type: uint256 }
+  - { name: highest, type: uint256 }
+  - { name: lowest, type: uint256 }
+events:
+  - event: Ping
+    operations:
+      - type: upsert
+        set:
+          - { column: last_value, action: set, value: $id }
+          - { column: highest, action: max, value: $id }
+          - { column: lowest, action: min, value: $id }
+"#,
+    )
+    .unwrap();
+    // The table that rindexer creates, which has no `rindexer_id` in ClickHouse
+    ch.execute(
+        "CREATE TABLE test_schema.ping_values (
+             last_value UInt256,
+             highest UInt256,
+             lowest UInt256,
+             rindexer_block_number UInt64,
+             rindexer_tx_hash FixedString(66),
+             rindexer_block_hash FixedString(66),
+             rindexer_contract_address FixedString(42),
+             rindexer_sequence_id UInt128
+         ) ENGINE = ReplacingMergeTree(rindexer_sequence_id)
+         ORDER BY ()",
+    )
+    .await
+    .unwrap();
+
+    // dev at blocks 102 and 103 is reorged
+    let events =
+        [("dev", 100, 10u64), ("other_network", 101, 30), ("dev", 102, 50), ("dev", 103, 5)].map(
+            |(network, block_number, id)| {
+                let id = DynSolValue::Uint(U256::from(id), 256);
+                let metadata = TxMetadata {
+                    block_number,
+                    block_timestamp: None,
+                    tx_hash: B256::from(U256::from(block_number).to_be_bytes::<32>()),
+                    block_hash: B256::ZERO,
+                    contract_address: Address::ZERO,
+                    log_index: U256::ZERO,
+                    tx_index: 0,
+                };
+                (vec![LogParam::new("id".to_string(), id)], network.to_string(), metadata)
+            },
+        );
+    process_table_operations(
+        &[TableRuntime::new(table, "test_indexer", "PingPong")],
+        "Ping",
+        &events,
+        None,
+        Some(ch.clone()),
+        Arc::new(HashMap::new()),
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let journal_column = |derived_column: &str, action| DerivedColumnJournal {
+        derived_column: derived_column.to_string(),
+        action,
+        where_columns: vec!["rindexer_id".to_string()],
+    };
+    let task = ReorgTask {
+        network: "dev".to_string(),
+        fork_point: 102,
+        detection_point: 103,
+        event_tables: vec![EventTableInfo::try_new(
+            "test_schema".to_string(),
+            "ping_pong_ping".to_string(),
+            "test_schema_ping".to_string(),
+            "test_indexer".to_string(),
+            "PingPong".to_string(),
+            "Ping".to_string(),
+        )
+        .unwrap()],
+        derived_tables: vec![DerivedTableInfo {
+            full_table_name: "test_schema.ping_values".to_string(),
+            cross_chain: true,
+            rollback_ops: vec![],
+            journal_columns: vec![
+                journal_column("last_value", SetAction::Set),
+                journal_column("highest", SetAction::Max),
+                journal_column("lowest", SetAction::Min),
+            ],
+        }],
+        canonical_blocks: vec![],
+    };
+    let mut task_window = BlockChainWindow::try_new(256).unwrap();
+
+    // The second time there is no journal entry to restore the values from, so they stay
+    for journal in ["filled", "empty"] {
+        task.execute(&mut task_window, None, Some(&ch), None)
+            .await
+            .expect("journal recalc reorg task failed");
+        for (column, expected) in [("last_value", 30u64), ("highest", 30), ("lowest", 10)] {
+            let value: u64 = ch
+                .query_one(&format!("SELECT toUInt64({column}) FROM test_schema.ping_values FINAL"))
+                .await
+                .unwrap();
+            assert_eq!(value, expected, "{column} with the journal {journal}");
+        }
+        ch.execute("TRUNCATE TABLE rindexer_internal.derived_op_log").await.unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------
