@@ -50,12 +50,15 @@ use crate::{
         sql_type_wrapper::EthereumSqlTypeWrapper,
     },
     indexer::{
-        reorg::{task::ReorgTask, BlockChainWindow, DerivedTableInfo, EventTableInfo},
+        reorg::{
+            task::ReorgTask, BlockChainWindow, DerivedColumnJournal, DerivedTableInfo,
+            EventTableInfo,
+        },
         start::build_derived_tables_for_event,
         Indexer,
     },
     manifest::{
-        contract::{injected_columns, Table},
+        contract::{injected_columns, SetAction, Table},
         core::Constants,
         native_transfer::NativeTransfers,
     },
@@ -1664,6 +1667,44 @@ events:
 
     let row = harness.client.query_one(&sql, &[]).await.expect("one row for all networks");
     assert_eq!(row.get::<_, &str>(0), "(30,30,10)");
+}
+
+/// The reorged block leaves its `rindexer_sequence_id` on the rows it wrote. The new block
+/// can carry the event at an earlier position, and its value must still replace the old one.
+#[tokio::test]
+async fn set_only_table_takes_the_value_of_the_new_block_after_a_reorg() {
+    let harness = Harness::start("reorged", "Transfer", None).await;
+    let latest = harness.runtime(set_only_latest_amount_table());
+    harness.create_table(&latest).await;
+
+    let holder = hex(addr(0xAA));
+    let table = latest.full_table_name.clone();
+    let tables = [latest];
+    let transfer = |block, index, amount| {
+        let mut event = transfer_events(block, &[(0x11, 0xAA, amount)]).remove(0);
+        event.2 = metadata(block, index);
+        event
+    };
+
+    let reorged = [transfer(BASE_BLOCK, 5, 10)];
+    harness.run_batch(&tables, "Transfer", &reorged).await.expect("reorged block");
+    let journal = DerivedColumnJournal::try_new(
+        "last_amount".to_string(),
+        SetAction::Set,
+        vec!["holder".to_string()],
+    )
+    .unwrap();
+    let derived = DerivedTableInfo::try_new(table.clone(), false, vec![], vec![journal]).unwrap();
+    harness.reorg(BASE_BLOCK, derived).await;
+
+    let new = [transfer(BASE_BLOCK, 2, 20)];
+    harness.run_batch(&tables, "Transfer", &new).await.expect("new block");
+    assert_eq!(harness.holder_values(&table, "last_amount").await.get(&holder), Some(&20));
+
+    // A block before the fork point must still not overwrite.
+    let stale = [transfer(BASE_BLOCK - 1, 9, 99)];
+    harness.run_batch(&tables, "Transfer", &stale).await.expect("stale batch");
+    assert_eq!(harness.holder_values(&table, "last_amount").await.get(&holder), Some(&20));
 }
 
 /// `DATABASE_POOL_SIZE=1`: a full batch (two-operation table, a journaled `set` table,

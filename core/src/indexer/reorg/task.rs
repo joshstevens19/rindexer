@@ -5,6 +5,8 @@ use crate::database::clickhouse::client::ClickhouseClient;
 use crate::database::postgres::client::PostgresClient;
 #[cfg(any(feature = "postgres", feature = "clickhouse"))]
 use crate::helpers::generate_random_id;
+#[cfg(feature = "postgres")]
+use crate::manifest::contract::compute_sequence_id;
 use crate::{
     event::{
         parse_arithmetic_expression, parse_filter_expression, Accessor, ArithmeticExpr,
@@ -1504,17 +1506,11 @@ impl ReorgTask {
         Ok(())
     }
 
-    /// Delete the rows that the reorged events wrote in cross-chain tables which have no
-    /// value to restore. These tables have no `network` column, so the rows are found from
-    /// the raw events, and this must run before the rollback deletes them.
+    /// SQL that selects the block number and transaction of the events that the rollback is
+    /// about to delete.
     #[cfg(any(feature = "postgres", feature = "clickhouse"))]
-    async fn delete_cross_chain_rows(
-        &self,
-        #[cfg(feature = "postgres")] pg: Option<&PgTransaction<'_>>,
-        #[cfg(feature = "clickhouse")] ch: Option<&Arc<ClickhouseClient>>,
-    ) -> anyhow::Result<()> {
-        let reorged_events = self
-            .event_tables
+    fn reorged_events_sql(&self) -> String {
+        self.event_tables
             .iter()
             .map(|event_table| {
                 format!(
@@ -1524,7 +1520,61 @@ impl ReorgTask {
                 )
             })
             .collect::<Vec<_>>()
-            .join(" UNION ALL ");
+            .join(" UNION ALL ")
+    }
+
+    /// Move the rows last written by the reorged events back before the fork point. This must
+    /// run before the rollback deletes these events.
+    ///
+    /// A `set` only replaces a value when its `rindexer_sequence_id` is higher than the one
+    /// of the row, and the new chain can emit its event at the same position in the block
+    /// or earlier.
+    #[cfg(feature = "postgres")]
+    async fn rewind_sequence_ids(&self, pg: &PgTransaction<'_>) -> anyhow::Result<()> {
+        for dt in &self.derived_tables {
+            // The rows of the other tables are deleted
+            if dt.rollback_ops.is_empty() && dt.journal_columns.is_empty() {
+                continue;
+            }
+            // Callers can register tables that rindexer did not create
+            let has_columns: bool = pg
+                .query_one(
+                    "SELECT COUNT(*) = 3 FROM pg_attribute \
+                     WHERE attrelid = to_regclass($1) AND attname IN \
+                     ('rindexer_block_number', 'rindexer_tx_hash', 'rindexer_sequence_id')",
+                    &[&dt.full_table_name],
+                )
+                .await?
+                .get(0);
+            if !has_columns {
+                continue;
+            }
+
+            pg.batch_execute(&format!(
+                "UPDATE {} SET rindexer_sequence_id = {} \
+                 WHERE (rindexer_block_number, rindexer_tx_hash) IN ({})",
+                dt.full_table_name,
+                compute_sequence_id(self.fork_point, 0, 0).saturating_sub(1),
+                self.reorged_events_sql(),
+            ))
+            .await
+            .with_context(|| {
+                format!("PostgreSQL: failed to rewind the sequence ids of {}", dt.full_table_name)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Delete the rows that the reorged events wrote in cross-chain tables which have no
+    /// value to restore. These tables have no `network` column, so the rows are found from
+    /// the raw events, and this must run before the rollback deletes them.
+    #[cfg(any(feature = "postgres", feature = "clickhouse"))]
+    async fn delete_cross_chain_rows(
+        &self,
+        #[cfg(feature = "postgres")] pg: Option<&PgTransaction<'_>>,
+        #[cfg(feature = "clickhouse")] ch: Option<&Arc<ClickhouseClient>>,
+    ) -> anyhow::Result<()> {
+        let reorged_events = self.reorged_events_sql();
 
         for dt in &self.derived_tables {
             if !dt.cross_chain || !dt.rollback_ops.is_empty() || !dt.journal_columns.is_empty() {
@@ -1711,6 +1761,10 @@ impl ReorgTask {
             #[cfg(feature = "postgres")]
             let pg = pg_transaction.as_ref();
 
+            #[cfg(feature = "postgres")]
+            if let Some(pg) = pg {
+                self.rewind_sequence_ids(pg).await?;
+            }
             self.delete_cross_chain_rows(
                 #[cfg(feature = "postgres")]
                 pg,
