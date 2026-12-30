@@ -11,11 +11,6 @@ use crate::test_suite::TestContext;
 // ---------------------------------------------------------------------------
 
 /// Parsed row from a rindexer-produced Transfer CSV.
-///
-/// NOTE: rindexer CSV currently outputs 8 columns (no tx_index/log_index).
-/// The headers in abi.rs include tx_index/log_index but the data rows in
-/// no_code.rs do not — this is a known discrepancy. We parse based on
-/// actual data output (8 fields).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferRow {
     pub contract_address: String,
@@ -26,16 +21,16 @@ pub struct TransferRow {
     pub block_number: u64,
     pub block_hash: String,
     pub network: String,
+    pub tx_index: u64,
+    pub log_index: u64,
 }
 
 /// Unique identity for a log event — tx_hash is unique per-tx but NOT per-log.
-/// Without log_index in CSV, tx_hash is the best dedup key we have.
-/// Multiple events per tx will share the same identity (limitation of current CSV output).
-pub type EventIdentity = String; // tx_hash
+pub type EventIdentity = (String, u64); // (tx_hash, log_index)
 
 impl TransferRow {
     pub fn identity(&self) -> EventIdentity {
-        self.tx_hash.clone()
+        (self.tx_hash.clone(), self.log_index)
     }
 }
 
@@ -44,9 +39,6 @@ impl TransferRow {
 // ---------------------------------------------------------------------------
 
 /// Expected CSV column headers in order.
-/// NOTE: rindexer abi.rs writes 10 headers (including tx_index, log_index)
-/// but no_code.rs only writes 8 data fields. We validate against the actual
-/// header row written to the file (10 columns) but parse data flexibly.
 pub const EXPECTED_HEADERS: &[&str] = &[
     "contract_address",
     "from",
@@ -62,14 +54,10 @@ pub const EXPECTED_HEADERS: &[&str] = &[
 
 /// Parse a rindexer Transfer CSV file into typed rows.
 /// Uses the `csv` crate for correct field handling (not `split(',')`).
-///
-/// NOTE: rindexer writes 10 CSV headers but only 8 data fields per row
-/// (tx_index and log_index are missing from data). We use `flexible(true)`
-/// to tolerate this mismatch.
+/// A row with more or fewer fields than the header is an error.
 pub fn parse_transfer_csv(path: &str) -> Result<(Vec<String>, Vec<TransferRow>)> {
     let mut rdr = csv::ReaderBuilder::new()
         .has_headers(true)
-        .flexible(true)
         .from_path(path)
         .with_context(|| format!("Cannot open CSV at {}", path))?;
 
@@ -78,9 +66,6 @@ pub fn parse_transfer_csv(path: &str) -> Result<(Vec<String>, Vec<TransferRow>)>
     let mut rows = Vec::new();
     for result in rdr.records() {
         let record = result?;
-        if record.len() < 8 {
-            continue;
-        }
         rows.push(TransferRow {
             contract_address: record[0].to_lowercase(),
             from: record[1].to_lowercase(),
@@ -90,6 +75,8 @@ pub fn parse_transfer_csv(path: &str) -> Result<(Vec<String>, Vec<TransferRow>)>
             block_number: record[5].parse::<u64>()?,
             block_hash: record[6].to_lowercase(),
             network: record[7].to_string(),
+            tx_index: record[8].parse::<u64>()?,
+            log_index: record[9].parse::<u64>()?,
         });
     }
 

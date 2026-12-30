@@ -703,6 +703,8 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
                     csv_data.push(format!("{block_number:?}"));
                     csv_data.push(format!("{block_hash:?}"));
                     csv_data.push(network.clone());
+                    csv_data.push(transaction_index.to_string());
+                    csv_data.push(log_index.to_string());
 
                     csv_bulk_data.push(csv_data);
                 }
