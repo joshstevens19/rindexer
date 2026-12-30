@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: no-code CSV storage now writes dynamic `bytes` event params as `0x`-hex (e.g. `0xdeadbeef`) instead of a decimal byte array like `[222, 173, 190, 239]`, matching how `bytesN`, Postgres, and streams already encode them. Previously the CSV value was an unparseable Rust debug string
 - fix: `rindexer start --watch` now reloads when a network's `reorg_handling`, `get_logs_settings`, `disable_logs_bloom_checks`, `multicall3_address` or `reth` settings change. Before, such an edit was logged as "no meaningful changes detected" and kept the old settings until a manual restart
 - fix: Postgres now stores `int136[]` to `int256[]` event params, such as `deltas` in Balancer V2's `PoolBalanceChanged`. Before, Postgres refused the insert with `number of array dimensions (825241648) exceeds the maximum allowed (6)`, so none of these events was stored. `EthereumSqlTypeWrapper::VecU512`, for Rust projects that use it in their own queries, had the same bug
 
