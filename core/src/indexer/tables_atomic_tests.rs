@@ -751,6 +751,7 @@ impl Harness {
             providers,
             &Constants::new(),
             &HashMap::new(),
+            None,
         )
         .await
     }

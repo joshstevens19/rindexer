@@ -150,11 +150,14 @@ use crate::database::clickhouse::{
     client::ClickhouseClient,
 };
 #[cfg(feature = "postgres")]
-use crate::database::postgres::{
-    batch_operations::execute_dynamic_batch_operation,
-    client::{pg_error_to_string, PostgresClient},
-    generate::generate_table_op_claim_table_sql,
-    write_mode::PgWriteMode,
+use crate::database::{
+    generate::generate_indexer_contract_schema_name,
+    postgres::{
+        batch_operations::execute_dynamic_batch_operation,
+        client::{pg_error_to_string, PostgresClient},
+        generate::{generate_internal_event_table_name, generate_table_op_claim_table_sql},
+        write_mode::PgWriteMode,
+    },
 };
 use crate::{
     adaptive_concurrency::ADAPTIVE_CONCURRENCY,
@@ -190,6 +193,52 @@ use tokio::sync::RwLock;
 #[cfg(feature = "postgres")]
 use tokio_postgres::Transaction as PgTransaction;
 use tracing::{debug, info, warn};
+
+/// Configuration for tracking and checkpointing progress during table operations.
+#[derive(Clone)]
+pub struct ProgressCheckpointConfig {
+    pub indexer_name: String,
+    pub contract_name: String,
+    pub event_name: String,
+    #[cfg(feature = "postgres")]
+    pub postgres: Option<Arc<PostgresClient>>,
+}
+
+impl ProgressCheckpointConfig {
+    pub fn new(
+        indexer_name: String,
+        contract_name: String,
+        event_name: String,
+        #[cfg(feature = "postgres")] postgres: Option<Arc<PostgresClient>>,
+    ) -> Self {
+        Self {
+            indexer_name,
+            contract_name,
+            event_name,
+            #[cfg(feature = "postgres")]
+            postgres,
+        }
+    }
+
+    /// Save the last synced block for a specific network.
+    /// Only updates if the new block is higher than the current value.
+    pub async fn checkpoint(&self, network: &str, block_number: u64) {
+        #[cfg(feature = "postgres")]
+        if let Some(postgres) = &self.postgres {
+            let schema =
+                generate_indexer_contract_schema_name(&self.indexer_name, &self.contract_name);
+            let table_name = generate_internal_event_table_name(&schema, &self.event_name);
+            let query = format!(
+                "UPDATE rindexer_internal.{table_name} SET last_synced_block = {block_number} WHERE network = '{network}' AND {block_number} > last_synced_block"
+            );
+            if let Err(e) = postgres.batch_execute(&query).await {
+                warn!("Failed to checkpoint progress at block {}: {:?}", block_number, e);
+            } else {
+                info!("Checkpointed {}::{} at block {}", self.event_name, network, block_number);
+            }
+        }
+    }
+}
 
 /// Cache key type for view calls: (network, contract_address, calldata, block_number).
 type ViewCallCacheKey = (String, Address, Bytes, u64);
@@ -3990,6 +4039,8 @@ async fn apply_table_operations_in_tx(
 /// * `providers` - RPC providers for view calls (keyed by network name)
 /// * `constants` - User-defined constants from the manifest (can be network-scoped)
 /// * `multicall_addresses` - Custom Multicall3 addresses per network (None = use default address)
+/// * `_checkpoint_config` - No longer used: a shutdown does not stop a batch halfway, so there is
+///   nothing to checkpoint
 #[allow(clippy::too_many_arguments)]
 pub async fn process_table_operations(
     tables: &[TableRuntime],
@@ -4000,6 +4051,7 @@ pub async fn process_table_operations(
     providers: Arc<HashMap<String, Arc<dyn ChainProvider>>>,
     constants: &Constants,
     multicall_addresses: &HashMap<String, Option<String>>,
+    _checkpoint_config: Option<&ProgressCheckpointConfig>,
 ) -> Result<(), String> {
     let prepared = prepare_table_operations(
         tables,

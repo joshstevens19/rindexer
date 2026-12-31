@@ -1050,6 +1050,7 @@ if let Some(clickhouse) = &params.clickhouse {
                         params.providers.clone(),
                         &params.constants,
                         &params.multicall_addresses,
+                        None,
                     )
                     .await
                     {
