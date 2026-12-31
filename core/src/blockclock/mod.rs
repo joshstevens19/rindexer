@@ -149,7 +149,12 @@ impl BlockClock {
         let logs = if let Ok(spaced) = SpacedNetwork::try_from(&self.fetcher.provider.chain()) {
             logs.into_iter()
                 .map(|mut log| {
-                    log.block_timestamp = spaced.get_block_time(log.block_number.unwrap());
+                    // Only fill gaps: a timestamp the log already carries is exact, and
+                    // `get_block_time` returns `None` past `max_safe_block`, which would
+                    // otherwise wipe it and force a needless RPC refetch.
+                    if log.block_timestamp.is_none() {
+                        log.block_timestamp = spaced.get_block_time(log.block_number.unwrap());
+                    }
                     log
                 })
                 .collect()
@@ -322,6 +327,25 @@ mod tests {
         // The log without a timestamp got it filled from the mock block
         let ts_101 = result.iter().find(|l| l.block_number == Some(101)).unwrap().block_timestamp;
         assert_eq!(ts_101, Some(1_700_000_012));
+    }
+
+    #[tokio::test]
+    async fn spaced_network_keeps_timestamps_logs_already_carry() {
+        // Base is a fixed-spacing network, but only up to its `max_safe_block`.
+        let mock = Arc::new(MockChainProvider::new(8453));
+        let clock = BlockClock::new(None, None, mock);
+        let past_safe_block =
+            SpacedNetwork::try_from(alloy_chains::NamedChain::Base).unwrap().max_safe_block() + 1;
+        let logs = vec![
+            make_log_with_timestamp(past_safe_block, Some(1_760_000_000)),
+            make_log_with_timestamp(100, None),
+        ];
+
+        // The mock serves no blocks: nothing here should need an RPC fetch.
+        let result = clock.attach_log_timestamps(logs).await.unwrap();
+
+        assert_eq!(result[0].block_timestamp, Some(1_760_000_000));
+        assert_eq!(result[1].block_timestamp, Some(1686789347 + 2 * 100));
     }
 
     #[tokio::test]
