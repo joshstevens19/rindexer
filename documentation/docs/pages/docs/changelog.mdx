@@ -2,6 +2,29 @@
 
 ### Breaking changes
 -------------------------------------------------
+
+### Bug fixes
+-------------------------------------------------
+
+### Features
+-------------------------------------------------
+
+## Releases
+-------------------------------------------------
+
+all release branches are deployed through `release/VERSION_NUMBER` branches
+
+# 1.4.0 - 31st December 2026
+
+github branch - https://github.com/joshstevens19/rindexer/tree/release/1.4.0
+
+- linux binary - https://github.com/joshstevens19/rindexer/releases/download/v1.4.0/rindexer_linux-amd64.tar.gz
+- mac apple silicon binary - https://github.com/joshstevens19/rindexer/releases/download/v1.4.0/rindexer_darwin-arm64.tar.gz
+- mac apple intel binary - https://github.com/joshstevens19/rindexer/releases/download/v1.4.0/rindexer_darwin-amd64.tar.gz
+- windows binary - https://github.com/joshstevens19/rindexer/releases/download/v1.4.0/rindexer_win32-amd64.zip
+
+### Breaking changes
+-------------------------------------------------
 - breaking: custom table `bytes` and `bytes1` to `bytes31` columns now store the actual bytes of event params and view call results instead of Rust debug text. Rows already stored keep the old debug text. If a custom table uses one of these columns in `where`, old rows no longer match new events (upserts create duplicate rows, updates and deletes miss old rows), so re-index those tables. Consumers that parsed the old format also need updating ([#565](https://github.com/joshstevens19/rindexer/pull/565))
 - breaking: in Postgres custom tables, `$rindexer_tx_index` in a `uint256`, `uint128`, `int256` or `int128` column is now stored as the real index instead of `0`, and `$rindexer_timestamp` of a cron operation in a `uint64` or `int64` column as seconds since 1970 instead of microseconds since 2000. Rows already stored are not repaired. If a table uses such a column in `where`, old rows no longer match new ones, so re-index it
 
@@ -34,11 +57,6 @@
 ### Features
 -------------------------------------------------
 - feat: **Stream only live events** — set `live_indexed_only: true` on a stream destination (webhook, SNS topic, Kafka topic, Redis stream, RabbitMQ exchange, Cloudflare queue) to skip historical backfill for that destination. Unset, historical events are still published. Rust handlers can call `rindexer::in_live_indexing()` (`false` during backfill, `true` on the live pass) without a signature change ([#208](https://github.com/joshstevens19/rindexer/issues/208)).
-
-## Releases
--------------------------------------------------
-
-all release branches are deployed through `release/VERSION_NUMBER` branches
 
 # 1.3.0 - 27th December 2026
 
