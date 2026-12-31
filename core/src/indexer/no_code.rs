@@ -3,10 +3,7 @@ use super::tables::{apply_table_operations, prepare_table_operations, PreparedTa
 use super::{
     cron_scheduler::{manifest_has_cron_tables, CronScheduler},
     native_transfer::{NATIVE_TRANSFER_ABI, NATIVE_TRANSFER_CONTRACT_NAME},
-    tables::{
-        prepare_table_event_timestamps, process_table_operations, ProgressCheckpointConfig,
-        TableRuntime, TxMetadata,
-    },
+    tables::{prepare_table_event_timestamps, process_table_operations, TableRuntime, TxMetadata},
 };
 #[cfg(feature = "clickhouse")]
 use crate::database::clickhouse::{
@@ -883,7 +880,6 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
                             Some(PgWriteMode::Tx(&tx)),
                             #[cfg(feature = "clickhouse")]
                             None,
-                            None,
                         )
                         .await
                         {
@@ -919,7 +915,6 @@ fn no_code_callback(params: Arc<NoCodeCallbackParams>) -> EventCallbacks {
                             #[cfg(feature = "postgres")]
 Some(PgWriteMode::Tx(&tx)),
                             #[cfg(feature = "clickhouse")]
-                            None,
                             None,
                         )
                         .await
@@ -1044,14 +1039,6 @@ if let Some(clickhouse) = &params.clickhouse {
                 }
 
                 if run_table_ops {
-                    // Create checkpoint config for saving progress on shutdown
-                    let checkpoint_config = ProgressCheckpointConfig::new(
-                        params.indexer_name.clone(),
-                        params.contract_name.clone(),
-                        params.event_info.name.clone(),
-                        #[cfg(feature = "postgres")]
-params.postgres.clone(),
-                    );
                     if let Err(e) = process_table_operations(
                         &params.tables,
                         params.event_info.abi_name(),
@@ -1063,7 +1050,7 @@ params.postgres.clone(),
                         params.providers.clone(),
                         &params.constants,
                         &params.multicall_addresses,
-                        Some(&checkpoint_config),
+                        None,
                     )
                     .await
                     {
