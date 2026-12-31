@@ -40,7 +40,9 @@ use crate::database::postgres::{
 };
 use crate::{
     database::{
-        generate::{generate_indexer_contract_schema_name, generate_tables_sql},
+        generate::{
+            drop_tables_for_indexer_sql, generate_indexer_contract_schema_name, generate_tables_sql,
+        },
         postgres::generate::{
             generate_derived_op_log_table_sql, generate_internal_event_table_name,
             generate_reorg_block_hashes_table_sql,
@@ -50,10 +52,12 @@ use crate::{
     indexer::{
         reorg::{task::ReorgTask, BlockChainWindow, DerivedTableInfo, EventTableInfo},
         start::build_derived_tables_for_event,
+        Indexer,
     },
     manifest::{
         contract::{injected_columns, Table},
         core::Constants,
+        native_transfer::NativeTransfers,
     },
     metrics::{database::record_atomic_batch, definitions::ATOMIC_BATCHES_TOTAL},
     provider::ChainProvider,
@@ -64,7 +68,7 @@ use alloy::{
     dyn_abi::DynSolValue,
     primitives::{Address, B256, I256, U256},
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use testcontainers::{runners::AsyncRunner, ContainerAsync};
 use testcontainers_modules::postgres::Postgres;
 #[cfg(feature = "postgres")]
@@ -1645,6 +1649,62 @@ async fn legacy_eager_path_matches_atomic_balances() {
     let eager_balances = harness.holder_balances(&eager.full_table_name).await;
     assert_eq!(atomic_balances, eager_balances, "both arms must agree on every balance");
     assert_eq!(atomic_balances, fold_transfers(&TRANSFERS), "and both must equal the fold");
+}
+
+/// `drop_each_run` and `rindexer delete` drop the tables of a project, then its next run
+/// applies the same logs again: they must fill the new tables. Another project of the same
+/// database keeps its tables and its claims, so there the replay must not count twice.
+#[tokio::test]
+async fn dropped_tables_are_filled_again() {
+    let harness = Harness::start("dropped", "Transfer", None).await;
+    let project = harness.runtime(two_op_balances_table("balances"));
+    let other = TableRuntime::new(two_op_balances_table("balances"), "other", &harness.contract);
+    let contract = format!("{{ name: {}, details: [], abi: unused.json }}", harness.contract);
+    let drop_project = drop_tables_for_indexer_sql(
+        Path::new("."),
+        &Indexer {
+            name: INDEXER.to_string(),
+            contracts: vec![serde_yaml::from_str(&contract).expect("contract yaml should parse")],
+            native_transfers: NativeTransfers::default(),
+        },
+    );
+    harness.client.batch_execute("CREATE SCHEMA other_dropped").await.expect("other schema");
+    harness.create_table(&other).await;
+
+    let tables = [project, other];
+    let events = transfer_events(BASE_BLOCK, &TRANSFERS);
+    for run in 1..=2 {
+        harness
+            .client
+            .batch_execute(&format!("{drop_project} CREATE SCHEMA {};", harness.schema))
+            .await
+            .expect("failed to drop the tables of the project");
+        harness.create_table(&tables[0]).await;
+        process_table_operations(
+            &tables,
+            "Transfer",
+            &events,
+            #[cfg(feature = "postgres")]
+            Some(harness.client.clone()),
+            #[cfg(feature = "clickhouse")]
+            None,
+            Arc::new(HashMap::new()),
+            &Constants::new(),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("the tables must be written");
+
+        for table in &tables {
+            assert_eq!(
+                harness.holder_balances(&table.full_table_name).await,
+                fold_transfers(&TRANSFERS),
+                "{} after run {run}",
+                table.full_table_name
+            );
+        }
+    }
 }
 
 /// The downstream-shaped fixture: a debit accumulator netted into `balance` by a
