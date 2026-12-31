@@ -259,6 +259,7 @@ pub mod injected_columns {
 
     /// Auto-incrementing ID for insert-only tables (BIGSERIAL in PostgreSQL).
     /// Used as primary key for tables that only use INSERT operations.
+    /// Always `1` in tables with one row for all networks, which have no other key.
     pub const RINDEXER_ID: &str = "rindexer_id";
 
     /// The block number of the event that last updated this row.
@@ -362,6 +363,12 @@ impl Table {
         let cron_ops =
             self.cron.iter().flat_map(|crons| crons.iter().flat_map(|c| c.operations.iter()));
         event_ops.chain(cron_ops)
+    }
+
+    /// Whether the table has one row for all networks: no `network` column and no `where` column
+    /// to identify it.
+    pub fn is_single_row(&self) -> bool {
+        self.global && self.cross_chain
     }
 
     /// Get all primary key column names derived from `where` clauses.

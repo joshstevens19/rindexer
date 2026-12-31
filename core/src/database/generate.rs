@@ -186,7 +186,7 @@ pub enum GenerateTablesForIndexerSqlError {
 }
 
 /// Generate SQL for custom tables
-fn generate_tables_sql(
+pub(crate) fn generate_tables_sql(
     tables: &[Table],
     contract_name: &str,
     schema_name: &str,
@@ -250,6 +250,8 @@ fn generate_tables_sql(
             // For insert-only tables, add auto-incrementing ID column
             if table.is_insert_only() {
                 columns.push(format!("\"{}\" BIGSERIAL", injected_columns::RINDEXER_ID));
+            } else if table.is_single_row() {
+                columns.push(format!("\"{}\" BIGINT DEFAULT 1", injected_columns::RINDEXER_ID));
             }
 
             // Build primary key constraint
@@ -258,9 +260,9 @@ fn generate_tables_sql(
                 primary_keys.push("network".to_string());
             }
 
-            // For insert-only tables, use auto-incrementing rindexer_id as PK
+            // For insert-only and single-row tables, use rindexer_id as PK
             // For other tables, use the where clause columns as PK
-            if table.is_insert_only() {
+            if table.is_insert_only() || table.is_single_row() {
                 primary_keys.push(format!("\"{}\"", injected_columns::RINDEXER_ID));
             } else {
                 for pk_col in table.primary_key_columns() {
@@ -589,10 +591,25 @@ pub fn drop_tables_for_indexer_sql(project_path: &Path, indexer: &Indexer) -> Co
 
     sql.push_str("DROP TABLE IF EXISTS rindexer_internal.latest_block;");
 
+    // Shared by every project of the database, and missing before the first run
+    sql.push_str(&generate_table_op_claim_table_sql());
+    sql.push_str(&generate_derived_op_log_table_sql());
+
     for contract in &indexer.contracts {
         let contract_name = contract.before_modify_name_if_filter_readonly();
         let schema_name = generate_indexer_contract_schema_name(&indexer.name, &contract_name);
         sql.push_str(format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE;").as_str());
+
+        // drop the claims and the reorg journal of the custom tables: a claim left behind
+        // would stop the next run from applying the same log to the new table
+        for table in ["table_op_claim", "derived_op_log"] {
+            sql.push_str(
+                format!(
+                    "DELETE FROM rindexer_internal.{table} WHERE split_part(derived_table, '.', 1) = '{schema_name}';"
+                )
+                .as_str(),
+            );
+        }
 
         // drop last synced blocks for contracts
         let abi_items = ABIItem::read_abi_items(project_path, contract);

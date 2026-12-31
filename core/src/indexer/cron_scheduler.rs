@@ -4,7 +4,7 @@
 //! allowing operations to run on a time-based schedule instead of
 //! (or in addition to) event triggers.
 
-use super::tables::{TableRowData, TxMetadata};
+use super::tables::{u64_to_wrapper, uint_to_wrapper, TableRowData, TxMetadata};
 #[cfg(feature = "clickhouse")]
 use crate::database::clickhouse::client::ClickhouseClient;
 #[cfg(feature = "postgres")]
@@ -1710,16 +1710,9 @@ async fn extract_cron_value(
     // Handle $rindexer_* built-ins
     if let Some(field_name) = value_ref.strip_prefix('$') {
         return match field_name {
-            "rindexer_block_number" => {
-                Some(EthereumSqlTypeWrapper::U64BigInt(tx_metadata.block_number))
-            }
+            "rindexer_block_number" => Some(u64_to_wrapper(tx_metadata.block_number, column_type)),
             "rindexer_block_timestamp" | "rindexer_timestamp" => {
-                if let Some(ts) = tx_metadata.block_timestamp {
-                    if let Some(dt) = DateTime::from_timestamp(ts.to::<i64>(), 0) {
-                        return Some(EthereumSqlTypeWrapper::DateTime(dt.with_timezone(&Utc)));
-                    }
-                }
-                None
+                cron_timestamp(tx_metadata.block_timestamp?, column_type)
             }
             "rindexer_tx_hash" => {
                 Some(EthereumSqlTypeWrapper::StringChar(format!("{:?}", tx_metadata.tx_hash)))
@@ -1767,16 +1760,9 @@ fn extract_cron_value_sync(
     // Handle $rindexer_* built-ins
     if let Some(field_name) = value_ref.strip_prefix('$') {
         return match field_name {
-            "rindexer_block_number" => {
-                Some(EthereumSqlTypeWrapper::U64BigInt(tx_metadata.block_number))
-            }
+            "rindexer_block_number" => Some(u64_to_wrapper(tx_metadata.block_number, column_type)),
             "rindexer_block_timestamp" | "rindexer_timestamp" => {
-                if let Some(ts) = tx_metadata.block_timestamp {
-                    if let Some(dt) = DateTime::from_timestamp(ts.to::<i64>(), 0) {
-                        return Some(EthereumSqlTypeWrapper::DateTime(dt.with_timezone(&Utc)));
-                    }
-                }
-                None
+                cron_timestamp(tx_metadata.block_timestamp?, column_type)
             }
             "rindexer_tx_hash" => {
                 Some(EthereumSqlTypeWrapper::StringChar(format!("{:?}", tx_metadata.tx_hash)))
@@ -1798,9 +1784,89 @@ fn extract_cron_value_sync(
     super::tables::parse_literal_value_for_column(value_ref, column_type)
 }
 
+/// Converts the timestamp of a cron operation to the wrapper of its column type. A column that holds
+/// text or bytes keeps the date.
+fn cron_timestamp(epoch: U256, column_type: &ColumnType) -> Option<EthereumSqlTypeWrapper> {
+    let date = DateTime::from_timestamp(epoch.to::<i64>(), 0)?;
+
+    Some(match column_type {
+        // The text that ClickHouse stores for a `DateTime`
+        ColumnType::String => {
+            EthereumSqlTypeWrapper::String(date.format("%Y-%m-%dT%H:%M:%S").to_string())
+        }
+        ColumnType::Bytes | ColumnType::Bytes32 | ColumnType::Address => {
+            EthereumSqlTypeWrapper::DateTime(date)
+        }
+        _ => uint_to_wrapper(epoch, column_type),
+    })
+}
+
 /// Check if any tables in the manifest have cron triggers.
 pub fn manifest_has_cron_tables(manifest: &Manifest) -> bool {
     manifest.contracts.iter().filter_map(|c| c.tables.as_ref()).flatten().any(|t| t.has_cron())
+}
+
+#[cfg(test)]
+mod cron_value_tests {
+    use super::*;
+
+    /// The values of a live and of a historical run.
+    async fn values(field: &str, column_type: &ColumnType) -> [EthereumSqlTypeWrapper; 2] {
+        let address = Address::ZERO;
+        let meta = TxMetadata {
+            block_number: 20_000_000,
+            block_timestamp: Some(U256::from(1700000000u64)),
+            tx_hash: B256::ZERO,
+            block_hash: B256::ZERO,
+            contract_address: address,
+            log_index: U256::ZERO,
+            tx_index: 0,
+        };
+
+        [
+            extract_cron_value(field, &meta, &address, column_type, None, "ethereum").await,
+            extract_cron_value_sync(field, &meta, &address, column_type),
+        ]
+        .map(Option::unwrap)
+    }
+
+    #[tokio::test]
+    async fn built_in_numbers_have_the_type_of_their_column() {
+        for field in ["$rindexer_block_number", "$rindexer_block_timestamp", "$rindexer_timestamp"]
+        {
+            for column_type in
+                [ColumnType::Uint64, ColumnType::Uint256, ColumnType::String, ColumnType::Timestamp]
+            {
+                for value in values(field, &column_type).await {
+                    let matches_column = match column_type {
+                        ColumnType::Uint64 => matches!(value, EthereumSqlTypeWrapper::U64BigInt(_)),
+                        ColumnType::Uint256 => {
+                            matches!(value, EthereumSqlTypeWrapper::U256Numeric(_))
+                        }
+                        ColumnType::String => matches!(value, EthereumSqlTypeWrapper::String(_)),
+                        _ => matches!(value, EthereumSqlTypeWrapper::DateTime(_)),
+                    };
+                    assert!(matches_column, "{field} in a {column_type:?} column: {value:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "clickhouse")]
+    #[tokio::test]
+    async fn timestamps_keep_their_date_in_clickhouse_text_columns() {
+        for field in ["$rindexer_block_timestamp", "$rindexer_timestamp"] {
+            for column_type in [ColumnType::String, ColumnType::Bytes, ColumnType::Bytes32] {
+                for value in values(field, &column_type).await {
+                    assert_eq!(
+                        value.to_clickhouse_value(),
+                        "'2023-11-14T22:13:20'",
+                        "{field} in a {column_type:?} column"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

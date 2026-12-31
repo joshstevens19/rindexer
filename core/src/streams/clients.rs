@@ -497,6 +497,30 @@ impl StreamsClients {
         filtered_chunk
     }
 
+    /// Filters each chunk by the configured conditions and skips the ones left
+    /// with no events, so an empty message is never published. The index is the
+    /// position of the chunk before filtering, which keeps message ids stable.
+    fn publishable_chunks<'a>(
+        &'a self,
+        events: &'a [StreamEvent],
+        event_message: &'a EventMessage,
+        chunks: &'a [Vec<Value>],
+        force_send_network_wide: bool,
+    ) -> impl Iterator<Item = (usize, Vec<Value>)> + 'a {
+        chunks
+            .iter()
+            .map(move |chunk| {
+                self.filter_chunk_event_data_by_conditions(
+                    events,
+                    event_message,
+                    chunk,
+                    force_send_network_wide,
+                )
+            })
+            .enumerate()
+            .filter(|(_, filtered_chunk)| !filtered_chunk.is_empty())
+    }
+
     /// Returns `true` when the dispatch should be routed into the
     /// `FinalizedBuffer` instead of publishing immediately. Reorg
     /// notifications (`force_send_network_wide`) and synthetic messages
@@ -583,17 +607,9 @@ impl StreamsClients {
         chunks: Arc<Vec<Vec<Value>>>,
         force_send_network_wide: bool,
     ) -> StreamPublishes {
-        let tasks: Vec<_> = chunks
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let filtered_chunk: Vec<Value> = self.filter_chunk_event_data_by_conditions(
-                    &config.events,
-                    event_message,
-                    chunk,
-                    force_send_network_wide,
-                );
-
+        let tasks: Vec<_> = self
+            .publishable_chunks(&config.events, event_message, &chunks, force_send_network_wide)
+            .map(|(index, filtered_chunk)| {
                 let publish_message_id =
                     self.generate_publish_message_id(id, index, &config.prefix_id);
                 let client = Arc::clone(&client);
@@ -632,17 +648,9 @@ impl StreamsClients {
         chunks: Arc<Vec<Vec<Value>>>,
         force_send_network_wide: bool,
     ) -> StreamPublishes {
-        let tasks: Vec<_> = chunks
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let filtered_chunk: Vec<Value> = self.filter_chunk_event_data_by_conditions(
-                    &config.events,
-                    event_message,
-                    chunk,
-                    force_send_network_wide,
-                );
-
+        let tasks: Vec<_> = self
+            .publishable_chunks(&config.events, event_message, &chunks, force_send_network_wide)
+            .map(|(index, filtered_chunk)| {
                 let publish_message_id = self.generate_publish_message_id(id, index, &None);
                 let endpoint = config.endpoint.clone();
                 let shared_secret = config.shared_secret.clone();
@@ -683,17 +691,9 @@ impl StreamsClients {
         chunks: Arc<Vec<Vec<Value>>>,
         force_send_network_wide: bool,
     ) -> StreamPublishes {
-        let tasks: Vec<_> = chunks
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let filtered_chunk: Vec<Value> = self.filter_chunk_event_data_by_conditions(
-                    &config.events,
-                    event_message,
-                    chunk,
-                    force_send_network_wide,
-                );
-
+        let tasks: Vec<_> = self
+            .publishable_chunks(&config.events, event_message, &chunks, force_send_network_wide)
+            .map(|(index, filtered_chunk)| {
                 let publish_message_id = self.generate_publish_message_id(id, index, &None);
                 let client = Arc::clone(&client);
                 let exchange = config.exchange.clone();
@@ -741,17 +741,9 @@ impl StreamsClients {
         chunks: Arc<Vec<Vec<Value>>>,
         force_send_network_wide: bool,
     ) -> StreamPublishes {
-        let tasks: Vec<_> = chunks
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let filtered_chunk: Vec<Value> = self.filter_chunk_event_data_by_conditions(
-                    &config.events,
-                    event_message,
-                    chunk,
-                    force_send_network_wide,
-                );
-
+        let tasks: Vec<_> = self
+            .publishable_chunks(&config.events, event_message, &chunks, force_send_network_wide)
+            .map(|(index, filtered_chunk)| {
                 let publish_message_id = self.generate_publish_message_id(id, index, &None);
                 let client = Arc::clone(&client);
                 let exchange = config.topic.clone();
@@ -791,17 +783,9 @@ impl StreamsClients {
         chunks: Arc<Vec<Vec<Value>>>,
         force_send_network_wide: bool,
     ) -> StreamPublishes {
-        let tasks: Vec<_> = chunks
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let filtered_chunk: Vec<Value> = self.filter_chunk_event_data_by_conditions(
-                    &config.events,
-                    event_message,
-                    chunk,
-                    force_send_network_wide,
-                );
-
+        let tasks: Vec<_> = self
+            .publishable_chunks(&config.events, event_message, &chunks, force_send_network_wide)
+            .map(|(index, filtered_chunk)| {
                 let publish_message_id = self.generate_publish_message_id(id, index, &None);
                 let client = Arc::clone(&client);
                 let stream_name = config.stream_name.clone();
@@ -839,17 +823,9 @@ impl StreamsClients {
         chunks: Arc<Vec<Vec<Value>>>,
         force_send_network_wide: bool,
     ) -> StreamPublishes {
-        let tasks: Vec<_> = chunks
-            .iter()
-            .enumerate()
-            .map(|(index, chunk)| {
-                let filtered_chunk: Vec<Value> = self.filter_chunk_event_data_by_conditions(
-                    &config.events,
-                    event_message,
-                    chunk,
-                    force_send_network_wide,
-                );
-
+        let tasks: Vec<_> = self
+            .publishable_chunks(&config.events, event_message, &chunks, force_send_network_wide)
+            .map(|(index, filtered_chunk)| {
                 let publish_message_id = self.generate_publish_message_id(id, index, &None);
                 let client = Arc::clone(&client);
                 let queue_id = config.queue_id.clone();
@@ -1892,6 +1868,55 @@ mod tests {
         };
 
         let msg = sample_event_message();
+        let result =
+            webhook_clients(vec![config]).stream("id".to_string(), &msg, false, false).await;
+
+        assert_eq!(result.unwrap(), 1);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn stream_sends_nothing_when_conditions_match_no_event() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/hook").with_status(200).expect(0).create_async().await;
+
+        let mut conditions = serde_json::Map::new();
+        conditions.insert("value".to_string(), json!(">=2000000000000000000"));
+        let config = WebhookStreamConfig {
+            endpoint: format!("{}/hook", server.url()),
+            shared_secret: "s".to_string(),
+            networks: vec!["ethereum".to_string()],
+            events: vec![StreamEvent {
+                event_name: "Transfer".to_string(),
+                conditions: Some(vec![conditions]),
+                alias: None,
+            }],
+            delivery: None,
+        };
+
+        let msg = sample_event_message(); // value: 100
+        let result =
+            webhook_clients(vec![config]).stream("id".to_string(), &msg, false, false).await;
+
+        assert_eq!(result.unwrap(), 0);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn stream_sends_one_message_for_an_event_above_the_chunk_size() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/hook").with_status(200).expect(1).create_async().await;
+
+        let config = WebhookStreamConfig {
+            endpoint: format!("{}/hook", server.url()),
+            shared_secret: "s".to_string(),
+            networks: vec!["ethereum".to_string()],
+            events: vec![stream_event("Transfer")],
+            delivery: None,
+        };
+
+        let mut msg = sample_event_message();
+        msg.event_data = json!([{"data": "x".repeat(MAX_CHUNK_SIZE)}]);
         let result =
             webhook_clients(vec![config]).stream("id".to_string(), &msg, false, false).await;
 

@@ -35,7 +35,7 @@ use crate::{
         ContractEventDependencies, Indexer,
     },
     manifest::{
-        contract::{ColumnType, ReorgSafeDistance},
+        contract::{injected_columns, ColumnType, ReorgSafeDistance},
         core::Manifest,
         network::ReorgHandlingConfig,
     },
@@ -614,7 +614,7 @@ fn event_source_column_types(
 /// trace events so both sources contribute to reorg rollback.
 // Keep the two output maps explicit instead of wrapping them in a behaviorless type.
 #[allow(clippy::too_many_arguments)]
-fn build_derived_tables_for_event(
+pub(super) fn build_derived_tables_for_event(
     event_name: &str,
     indexer_name: &str,
     contract_name: &str,
@@ -667,6 +667,9 @@ fn build_derived_tables_for_event(
 
                 let mut where_col_names =
                     operation.where_clause.keys().cloned().collect::<Vec<_>>();
+                if tr.table.is_single_row() {
+                    where_col_names.push(injected_columns::RINDEXER_ID.to_string());
+                }
                 where_col_names.sort();
 
                 let columns: Vec<DerivedColumnRollback> = operation

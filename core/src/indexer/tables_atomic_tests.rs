@@ -40,15 +40,24 @@ use crate::database::postgres::{
 };
 use crate::{
     database::{
-        generate::generate_indexer_contract_schema_name,
+        generate::{
+            drop_tables_for_indexer_sql, generate_indexer_contract_schema_name, generate_tables_sql,
+        },
         postgres::generate::{
             generate_derived_op_log_table_sql, generate_internal_event_table_name,
+            generate_reorg_block_hashes_table_sql,
         },
         sql_type_wrapper::EthereumSqlTypeWrapper,
+    },
+    indexer::{
+        reorg::{task::ReorgTask, BlockChainWindow, DerivedTableInfo, EventTableInfo},
+        start::build_derived_tables_for_event,
+        Indexer,
     },
     manifest::{
         contract::{injected_columns, Table},
         core::Constants,
+        native_transfer::NativeTransfers,
     },
     metrics::{database::record_atomic_batch, definitions::ATOMIC_BATCHES_TOTAL},
     provider::ChainProvider,
@@ -59,7 +68,7 @@ use alloy::{
     dyn_abi::DynSolValue,
     primitives::{Address, B256, I256, U256},
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use testcontainers::{runners::AsyncRunner, ContainerAsync};
 use testcontainers_modules::postgres::Postgres;
 #[cfg(feature = "postgres")]
@@ -752,6 +761,40 @@ impl Harness {
         drop(tx);
     }
 
+    /// Rolls `block` back like the reorg coordinator, with `table` as the only custom table.
+    async fn reorg(&self, block: u64, table: DerivedTableInfo) {
+        self.client
+            .batch_execute(&generate_reorg_block_hashes_table_sql())
+            .await
+            .expect("failed to create the block hash table");
+        let raw_events = EventTableInfo::try_new(
+            self.schema.clone(),
+            self.raw_table.rsplit('.').next().unwrap().to_string(),
+            self.cursor_table.clone(),
+            INDEXER.to_string(),
+            self.contract.clone(),
+            "Transfer".to_string(),
+        )
+        .unwrap();
+        let task = ReorgTask {
+            network: NETWORK.to_string(),
+            fork_point: block,
+            detection_point: block,
+            event_tables: vec![raw_events],
+            canonical_blocks: vec![],
+            derived_tables: vec![table],
+        };
+        task.execute(
+            &mut BlockChainWindow::try_new(32).unwrap(),
+            Some(&self.client),
+            #[cfg(feature = "clickhouse")]
+            None,
+            None,
+        )
+        .await
+        .expect("the reorg must be handled");
+    }
+
     async fn count(&self, table: &str) -> i64 {
         let row = self
             .client
@@ -1440,6 +1483,103 @@ async fn set_only_table_keeps_sequence_guard_in_tx() {
     assert_eq!(harness.cursor_block().await, Some((BASE_BLOCK + 100) as i64));
 }
 
+/// `global: true` with `cross_chain: true`, like `global_supply` in the docs: no column of the
+/// manifest identifies the row.
+#[tokio::test]
+async fn global_cross_chain_table_has_one_row_for_all_networks() {
+    let harness = Harness::start("supply", "Transfer", None).await;
+    let supply = harness.runtime(parse_table(
+        r#"
+name: global_supply
+cross_chain: true
+global: true
+columns:
+  - { name: total, type: uint256, default: "0" }
+  - { name: last_value, type: uint256 }
+events:
+  - event: Transfer
+    operations:
+      - type: upsert
+        set:
+          - { column: total, action: add, value: $value }
+          - { column: last_value, action: set, value: $value }
+"#,
+    ));
+    let sql =
+        generate_tables_sql(std::slice::from_ref(&supply.table), "supply", &harness.schema, &[]);
+    harness.client.batch_execute(&sql).await.expect("the table must be created");
+    let tables = [supply];
+
+    let ethereum = transfer_events(BASE_BLOCK, &[(0x11, 0xAA, 10), (0x11, 0xBB, 20)]);
+    harness.run_batch(&tables, "Transfer", &ethereum).await.expect("first network");
+    let mut polygon = transfer_events(BASE_BLOCK + 10, &[(0x11, 0xAA, 5)]);
+    polygon[0].1 = "polygon".to_string();
+    harness.run_batch(&tables, "Transfer", &polygon).await.expect("second network");
+
+    let sql = format!("SELECT ROW(total, last_value)::TEXT FROM {}", tables[0].full_table_name);
+    let row = harness.client.query_one(&sql, &[]).await.expect("one row for all networks");
+    assert_eq!(row.get::<_, &str>(0), "(35,5)");
+}
+
+/// A reorg restores the values from the journal, which has no `where` column to find the row with.
+#[tokio::test]
+async fn global_cross_chain_table_gets_its_values_back_after_a_reorg() {
+    let harness = Harness::start("supply", "Transfer", None).await;
+    let values = harness.runtime(parse_table(
+        r#"
+name: transfer_values
+cross_chain: true
+global: true
+columns:
+  - { name: last_value, type: uint256 }
+  - { name: highest, type: uint256 }
+  - { name: lowest, type: uint256 }
+events:
+  - event: Transfer
+    operations:
+      - type: upsert
+        set:
+          - { column: last_value, action: set, value: $value }
+          - { column: highest, action: max, value: $value }
+          - { column: lowest, action: min, value: $value }
+"#,
+    ));
+    let sql =
+        generate_tables_sql(std::slice::from_ref(&values.table), "supply", &harness.schema, &[]);
+    harness.client.batch_execute(&sql).await.expect("the table must be created");
+    let tables = [values];
+    let sql =
+        format!("SELECT ROW(last_value, highest, lowest)::TEXT FROM {}", tables[0].full_table_name);
+
+    let kept = transfer_events(BASE_BLOCK, &[(0x11, 0xAA, 10)]);
+    let mut polygon = transfer_events(BASE_BLOCK + 1, &[(0x11, 0xAA, 30)]);
+    polygon[0].1 = "polygon".to_string();
+    let reorged = transfer_events(BASE_BLOCK + 2, &[(0x11, 0xAA, 50), (0x11, 0xAA, 5)]);
+    for events in [&kept, &polygon, &reorged] {
+        harness.run_batch(&tables, "Transfer", events).await.expect("the batch must commit");
+    }
+    let row = harness.client.query_one(&sql, &[]).await.expect("one row for all networks");
+    assert_eq!(row.get::<_, &str>(0), "(5,50,5)");
+
+    let mut derived_tables = HashMap::new();
+    build_derived_tables_for_event(
+        "Transfer",
+        INDEXER,
+        &harness.contract,
+        NETWORK,
+        &HashMap::new(),
+        &tables,
+        &mut derived_tables,
+        &mut HashMap::new(),
+    )
+    .expect("the table must be part of the rollback");
+    let table = derived_tables.remove(NETWORK).unwrap().remove(0);
+    harness.reorg(BASE_BLOCK + 2, table).await;
+
+    let row = harness.client.query_one(&sql, &[]).await.expect("one row for all networks");
+    assert_eq!(row.get::<_, &str>(0), "(30,30,10)");
+}
+
 /// `DATABASE_POOL_SIZE=1`: a full batch (two-operation table, a journaled `set` table,
 /// raw rows, cursor) commits on the single connection. Any nested pool checkout between
 /// BEGIN and COMMIT would wait on the connection the transaction holds and time out.
@@ -1509,6 +1649,62 @@ async fn legacy_eager_path_matches_atomic_balances() {
     let eager_balances = harness.holder_balances(&eager.full_table_name).await;
     assert_eq!(atomic_balances, eager_balances, "both arms must agree on every balance");
     assert_eq!(atomic_balances, fold_transfers(&TRANSFERS), "and both must equal the fold");
+}
+
+/// `drop_each_run` and `rindexer delete` drop the tables of a project, then its next run
+/// applies the same logs again: they must fill the new tables. Another project of the same
+/// database keeps its tables and its claims, so there the replay must not count twice.
+#[tokio::test]
+async fn dropped_tables_are_filled_again() {
+    let harness = Harness::start("dropped", "Transfer", None).await;
+    let project = harness.runtime(two_op_balances_table("balances"));
+    let other = TableRuntime::new(two_op_balances_table("balances"), "other", &harness.contract);
+    let contract = format!("{{ name: {}, details: [], abi: unused.json }}", harness.contract);
+    let drop_project = drop_tables_for_indexer_sql(
+        Path::new("."),
+        &Indexer {
+            name: INDEXER.to_string(),
+            contracts: vec![serde_yaml::from_str(&contract).expect("contract yaml should parse")],
+            native_transfers: NativeTransfers::default(),
+        },
+    );
+    harness.client.batch_execute("CREATE SCHEMA other_dropped").await.expect("other schema");
+    harness.create_table(&other).await;
+
+    let tables = [project, other];
+    let events = transfer_events(BASE_BLOCK, &TRANSFERS);
+    for run in 1..=2 {
+        harness
+            .client
+            .batch_execute(&format!("{drop_project} CREATE SCHEMA {};", harness.schema))
+            .await
+            .expect("failed to drop the tables of the project");
+        harness.create_table(&tables[0]).await;
+        process_table_operations(
+            &tables,
+            "Transfer",
+            &events,
+            #[cfg(feature = "postgres")]
+            Some(harness.client.clone()),
+            #[cfg(feature = "clickhouse")]
+            None,
+            Arc::new(HashMap::new()),
+            &Constants::new(),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("the tables must be written");
+
+        for table in &tables {
+            assert_eq!(
+                harness.holder_balances(&table.full_table_name).await,
+                fold_transfers(&TRANSFERS),
+                "{} after run {run}",
+                table.full_table_name
+            );
+        }
+    }
 }
 
 /// The downstream-shaped fixture: a debit accumulator netted into `balance` by a

@@ -224,8 +224,14 @@ fn get_expected_order_by_columns(table: &Table) -> Vec<String> {
         order_by.push("network".to_string());
     }
 
-    for pk_col in table.primary_key_columns() {
-        order_by.push(pk_col.to_string());
+    // For insert-only tables, use rindexer_sequence_id in ORDER BY (each row is unique)
+    // For other tables, use the where clause columns
+    if table.is_insert_only() {
+        order_by.push(injected_columns::RINDEXER_SEQUENCE_ID.to_string());
+    } else {
+        for pk_col in table.primary_key_columns() {
+            order_by.push(pk_col.to_string());
+        }
     }
 
     order_by
@@ -317,7 +323,10 @@ pub async fn detect_schema_changes(
             {
                 let expected_order_by = get_expected_order_by_columns(table);
 
-                if current_order_by != expected_order_by {
+                // `where` is a map: the order of its columns changes from one start to the next
+                if current_order_by.iter().collect::<HashSet<_>>()
+                    != expected_order_by.iter().collect::<HashSet<_>>()
+                {
                     changes.push(SchemaChange::ChangeOrderBy {
                         table_full_name: table_full_name.clone(),
                         current_order_by,
