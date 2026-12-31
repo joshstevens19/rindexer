@@ -7,8 +7,10 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: on Base, Blast, Soneium and World Chain, a log that already carries its block timestamp keeps it. Before, any log past the block range where these networks' block times are known to be fixed lost that timestamp when another log of the same batch had none, and rindexer fetched it again over RPC
 - fix: `$rindexer_*` numbers and arithmetic results are now stored as the type of their custom table column, for events and cron operations. Before, in Postgres, `$rindexer_block_number` in a `uint256` column, `$rindexer_block_timestamp` in a `uint64` column and `$rindexer_block_timestamp + 86400` in a `timestamp` column failed the batch, and `$rindexer_tx_index` in a `uint256` column was stored as `0`. `$rindexer_timestamp` of a cron operation in a `string` column failed too, and is now stored as `2026-12-30T12:02:08`, like in ClickHouse
 - fix: no-code CSV storage now writes dynamic `bytes` event params as `0x`-hex (e.g. `0xdeadbeef`) instead of a decimal byte array like `[222, 173, 190, 239]`, matching how `bytesN`, Postgres, and streams already encode them. Previously the CSV value was an unparseable Rust debug string
+- fix: custom tables in Postgres stay exact when a no-code project that also writes to CSV, streams or chat stops in the middle of a batch. Before, a restart after a crash could apply an operation twice, and a shutdown (Ctrl+C or `SIGTERM`) could skip the operations left in the batch, for example credit the receiver of a transfer without debiting the sender. rindexer now finishes the batch before it stops, so the log lines `Shutdown - checkpointing block ...` and `Checkpointed ...` are gone
 - fix: `rindexer start --watch` now reloads when a network's `reorg_handling`, `get_logs_settings`, `disable_logs_bloom_checks`, `multicall3_address` or `reth` settings change. Before, such an edit was logged as "no meaningful changes detected" and kept the old settings until a manual restart
 - fix: native transfers in the first block of a run are now indexed. Before, each run started one block too late: the first run skipped `start_block`, and every restart skipped the block after the last synced one. Transfers already skipped are not repaired
 - fix: native transfers are no longer skipped when rindexer stops (Ctrl+C, `SIGTERM` or a `--watch` reload) while it fetches or retries a batch of blocks. Before, the last synced block moved past that batch although nothing was stored, so the next run never indexed it. Transfers already skipped are not repaired
@@ -22,8 +24,11 @@
 
 - fix: streams no longer publish a message with an empty `event_data` when `conditions` match none of the events. Before, webhooks, SNS, RabbitMQ, Kafka, Redis and Cloudflare Queues got one for every block whose events were all filtered out, and also one ahead of a single event larger than 75 KB
 
+- fix: a chat with several `messages` for the same `event_name`, each with its own `filter_expression` or `conditions`, now sends every one that matches, on Telegram, Discord, Slack, Twilio, PagerDuty and OpsGenie. Before, only the first one in the list was used and the others were ignored without a warning. If your `rindexer.yaml` has such extra entries that you do not want, remove them
+
 ### Features
 -------------------------------------------------
+- feat: **Stream only live events** — set `live_indexed_only: true` on a stream destination (webhook, SNS topic, Kafka topic, Redis stream, RabbitMQ exchange, Cloudflare queue) to skip historical backfill for that destination. Unset, historical events are still published. Rust handlers can call `rindexer::in_live_indexing()` (`false` during backfill, `true` on the live pass) without a signature change ([#208](https://github.com/joshstevens19/rindexer/issues/208)).
 
 ## Releases
 -------------------------------------------------

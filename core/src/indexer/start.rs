@@ -18,8 +18,8 @@ use crate::{
         dependency::ContractEventsDependenciesConfig,
         last_synced::{get_last_synced_block_number, SyncConfig},
         native_transfer::{
-            native_transfer_block_fetch, native_transfer_block_processor, NATIVE_TRANSFER_ABI,
-            NATIVE_TRANSFER_CONTRACT_NAME,
+            native_transfer_block_fetch_inner, native_transfer_block_processor_inner,
+            NATIVE_TRANSFER_ABI, NATIVE_TRANSFER_CONTRACT_NAME,
         },
         process::{
             process_contracts_events_with_dependencies, process_non_blocking_event,
@@ -341,7 +341,7 @@ async fn start_indexing_traces(
 
         let reorg_coordinator = network_coordinators.get(&network_name).cloned();
 
-        let block_fetch_handle = tokio::spawn(native_transfer_block_fetch(
+        let block_fetch_handle = tokio::spawn(native_transfer_block_fetch_inner(
             network_details.cached_provider.clone(),
             block_tx,
             start_block,
@@ -363,8 +363,12 @@ async fn start_indexing_traces(
         let provider = network_details.cached_provider.clone();
         let config = config.clone();
 
-        let block_processor_handle =
-            tokio::spawn(native_transfer_block_processor(network_name, provider, config, block_rx));
+        let block_processor_handle = tokio::spawn(native_transfer_block_processor_inner(
+            network_name,
+            provider,
+            config,
+            block_rx,
+        ));
 
         non_blocking_process_events.push(block_processor_handle);
     }
