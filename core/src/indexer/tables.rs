@@ -182,6 +182,7 @@ use crate::{
 };
 use alloy::{
     dyn_abi::{DynSolType, DynSolValue},
+    json_abi::Param,
     primitives::{Address, Bytes, B256, I256, U256, U64},
 };
 use chrono::{DateTime, Utc};
@@ -2778,8 +2779,11 @@ async fn extract_value_from_event_async(
 /// 3. For array access, components describe each element's structure
 /// 4. For named field access after arrays, use components to find tuple position
 fn resolve_field_path(field_path: &str, log_params: &[LogParam]) -> Option<DynSolValue> {
-    use alloy::json_abi::Param;
+    resolve_field(field_path, log_params).map(|(value, _)| value)
+}
 
+/// Same as [`resolve_field_path`], with the ABI components of the value.
+fn resolve_field(field_path: &str, log_params: &[LogParam]) -> Option<(DynSolValue, Vec<Param>)> {
     // Parse the path into segments, separating array indices
     let segments = parse_path_segments(field_path);
     if segments.is_empty() {
@@ -2864,7 +2868,7 @@ fn resolve_field_path(field_path: &str, log_params: &[LogParam]) -> Option<DynSo
         }
     }
 
-    Some(current_value)
+    Some((current_value, current_components))
 }
 
 /// Parses a field path into segments, grouping field paths together and separating array indices.
@@ -3430,10 +3434,32 @@ fn literal_to_wrapper(value: &str, column_type: &ColumnType) -> EthereumSqlTypeW
 fn log_params_to_json(log_params: &[LogParam]) -> Value {
     let mut map = serde_json::Map::new();
     for param in log_params {
-        let value = dyn_sol_value_to_json(&param.value);
+        let mut value = dyn_sol_value_to_json(&param.value);
+        name_struct_fields(&mut value, &param.components);
         map.insert(param.name.clone(), value);
     }
     Value::Object(map)
+}
+
+/// Adds the fields of a struct under their ABI names, next to their positions.
+fn name_struct_fields(value: &mut Value, components: &[Param]) {
+    match value {
+        Value::Array(elements) => {
+            for element in elements {
+                name_struct_fields(element, components);
+            }
+        }
+        Value::Object(fields) => {
+            for (position, component) in components.iter().enumerate() {
+                if let Some(field) = fields.get_mut(&position.to_string()) {
+                    name_struct_fields(field, &component.components);
+                    let field = field.clone();
+                    fields.insert(component.name.clone(), field);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Converts a DynSolValue to a JSON Value for filter evaluation.
@@ -3462,7 +3488,7 @@ fn dyn_sol_value_to_json(value: &DynSolValue) -> Value {
                 .collect();
             Value::Object(obj)
         }
-        DynSolValue::Array(values) => {
+        DynSolValue::Array(values) | DynSolValue::FixedArray(values) => {
             json!(values.iter().map(dyn_sol_value_to_json).collect::<Vec<_>>())
         }
         _ => json!(format!("{:?}", value)),
@@ -3522,18 +3548,11 @@ fn expand_iterate_bindings(
     }
 
     // Extract arrays for each binding
-    let mut arrays: Vec<(&IterateBinding, Vec<DynSolValue>)> = Vec::new();
+    let mut arrays: Vec<(&IterateBinding, Vec<DynSolValue>, Vec<Param>)> = Vec::new();
 
     for binding in bindings {
         // Find the field in log_params (supports nested paths like "data.ids")
-        let value = if binding.array_field.contains('.') {
-            let (root, rest) = binding.array_field.split_once('.')?;
-            let param = log_params.iter().find(|p| p.name == root)?;
-            param.get_param_value(rest)?
-        } else {
-            let param = log_params.iter().find(|p| p.name == binding.array_field)?;
-            param.value.clone()
-        };
+        let (value, components) = resolve_field(&binding.array_field, log_params)?;
 
         // Extract array elements
         let elements = match value {
@@ -3544,7 +3563,7 @@ fn expand_iterate_bindings(
             }
         };
 
-        arrays.push((binding, elements));
+        arrays.push((binding, elements, components));
     }
 
     // Verify all arrays have the same length
@@ -3553,7 +3572,7 @@ fn expand_iterate_bindings(
     }
 
     let expected_len = arrays[0].1.len();
-    for (binding, arr) in &arrays {
+    for (binding, arr, _) in &arrays {
         if arr.len() != expected_len {
             debug!(
                 "iterate binding '{}' has length {} but expected {} (arrays must have equal length)",
@@ -3573,9 +3592,12 @@ fn expand_iterate_bindings(
         let mut expanded_params = log_params.to_vec();
 
         // Add synthetic params for each binding
-        for (binding, arr) in &arrays {
-            let element_value = arr[idx].clone();
-            expanded_params.push(LogParam::new(binding.alias.clone(), element_value));
+        for (binding, arr, components) in &arrays {
+            expanded_params.push(LogParam {
+                name: binding.alias.clone(),
+                value: arr[idx].clone(),
+                components: components.clone(),
+            });
         }
 
         result.push(expanded_params);

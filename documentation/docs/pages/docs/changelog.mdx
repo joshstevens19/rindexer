@@ -6,6 +6,8 @@
 ### Bug fixes
 -------------------------------------------------
 
+- fix: custom tables now read the fields of a struct by name everywhere, such as `$order.amount` in `if:`, `$if()` and arithmetic, and the elements of an `iterate` over an array of structs. Before, only `value: $order.amount` alone worked: `if: "$order.amount > 0"`, an example of the docs, skipped every event without an error
+
 ### Features
 -------------------------------------------------
 
