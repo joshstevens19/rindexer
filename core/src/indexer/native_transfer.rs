@@ -81,14 +81,19 @@ pub struct NativeTransfer {
     pub transaction_information: TxInformation,
 }
 
+/// Buffer size for the compatibility bridge channels in the public
+/// `native_transfer_block_fetch` / `native_transfer_block_processor` shims.
+/// Mirrors the channel the live-aware pipeline creates in `indexer::start`.
+const NATIVE_TRANSFER_BRIDGE_CHANNEL_SIZE: usize = 4096;
+
 /// Push a range of blocks to the back-pressured channel and block producer when full.
-async fn push_range(block_tx: &mpsc::Sender<U64>, last: U64, latest: U64) {
+async fn push_range(block_tx: &mpsc::Sender<(U64, bool)>, last: U64, latest: U64, is_live: bool) {
     let range: RangeInclusive<u64> =
         last.try_into().expect("U64 fits u64")..=latest.try_into().expect("U64 fits u64");
     let mut range = range.collect::<VecDeque<_>>();
 
     while let Some(block) = range.pop_front() {
-        if let Err(e) = block_tx.send(U64::from(block)).await {
+        if let Err(e) = block_tx.send((U64::from(block), is_live)).await {
             if block_tx.is_closed() {
                 // Log error if not shutting down
                 if is_running() {
@@ -101,6 +106,18 @@ async fn push_range(block_tx: &mpsc::Sender<U64>, last: U64, latest: U64) {
             range.push_front(block);
         }
     }
+}
+
+/// Whether a pushed range belongs to the live pass rather than historical backfill.
+///
+/// True once we have caught up to the chain tip: either a previous range already
+/// reached it (`already_caught_up`), or this range begins at the (head-trimmed)
+/// `tip` and so has no history behind it to backfill. The latter case is the fix for
+/// a restart that resumes at `last_synced + 1` already at the tip, and a first boot at
+/// the head — where the first live range would otherwise be tagged historical and a
+/// `live_indexed_only` destination (plus `in_live_indexing()`) would drop it.
+fn range_is_live(already_caught_up: bool, from_block: U64, tip: U64) -> bool {
+    already_caught_up || from_block >= tip
 }
 
 /// Result of a reorg check over a pending block range.
@@ -232,10 +249,60 @@ pub(crate) async fn native_transfer_detect_reorg_in_range(
 ///
 /// This process respects channel backpressure and will only complete once the `end_block` is
 /// reached.
+///
+/// Public API shim: keeps the pre-#208 `Sender<U64>` signature so external callers
+/// are unaffected. Forwards pushed blocks onto the external channel, dropping the
+/// internal phase flag. The live-aware pipeline calls
+/// [`native_transfer_block_fetch_inner`] with a `(U64, bool)` channel.
 #[allow(clippy::too_many_arguments)]
 pub async fn native_transfer_block_fetch(
     publisher: Arc<dyn ChainProvider>,
     block_tx: mpsc::Sender<U64>,
+    start_block: U64,
+    end_block: Option<U64>,
+    indexing_distance_from_head: U64,
+    network: String,
+    cancel_token: CancellationToken,
+    #[cfg(feature = "postgres")] postgres: Option<Arc<PostgresClient>>,
+    indexer_name: String,
+    reorg_coordinator: Option<Arc<Mutex<ReorgCoordinator>>>,
+    #[cfg(feature = "clickhouse")] clickhouse: Option<Arc<ClickhouseClient>>,
+    trace_registry: Arc<TraceCallbackRegistry>,
+) -> Result<(), ProcessEventError> {
+    let (inner_tx, mut inner_rx) =
+        mpsc::channel::<(U64, bool)>(NATIVE_TRANSFER_BRIDGE_CHANNEL_SIZE);
+    let forward = tokio::spawn(async move {
+        while let Some((block, _is_live)) = inner_rx.recv().await {
+            if block_tx.send(block).await.is_err() {
+                break;
+            }
+        }
+    });
+    let result = native_transfer_block_fetch_inner(
+        publisher,
+        inner_tx,
+        start_block,
+        end_block,
+        indexing_distance_from_head,
+        network,
+        cancel_token,
+        #[cfg(feature = "postgres")]
+        postgres,
+        indexer_name,
+        reorg_coordinator,
+        #[cfg(feature = "clickhouse")]
+        clickhouse,
+        trace_registry,
+    )
+    .await;
+    let _ = forward.await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn native_transfer_block_fetch_inner(
+    publisher: Arc<dyn ChainProvider>,
+    block_tx: mpsc::Sender<(U64, bool)>,
     start_block: U64,
     end_block: Option<U64>,
     indexing_distance_from_head: U64,
@@ -249,6 +316,10 @@ pub async fn native_transfer_block_fetch(
 ) -> Result<(), ProcessEventError> {
     let mut last_seen_block = start_block;
     let mut switch_watcher = EndpointSwitchWatcher::new(publisher.as_ref());
+    // False while backfilling history, true once we have first reached the tip.
+    // Every range pushed after that is the live pass and is marked accordingly so
+    // `live_indexed_only` streams and `in_live_indexing()` can tell them apart.
+    let mut caught_up = false;
 
     loop {
         if !is_running() || cancel_token.is_cancelled() {
@@ -370,8 +441,18 @@ pub async fn native_transfer_block_fetch(
                         NativeTransferReorgOutcome::Canonical
                         | NativeTransferReorgOutcome::NoCoordinator => {
                             debug!("Pushing trace blocks {} - {}", from_block, to_block);
-                            push_range(&block_tx, from_block, to_block).await;
+                            // Decide liveness before the push: a range that begins at the
+                            // (head-trimmed) tip has no history behind it, so it is already
+                            // the live pass even if no earlier range flipped `caught_up`
+                            // (restart resuming at the tip, first boot at the head).
+                            let live = range_is_live(caught_up, from_block, block);
+                            push_range(&block_tx, from_block, to_block, live).await;
                             last_seen_block = to_block;
+                            // Reaching the (head-trimmed) tip means the historical
+                            // backfill is done; subsequent ranges are the live pass.
+                            if to_block >= block {
+                                caught_up = true;
+                            }
                         }
                         NativeTransferReorgOutcome::Rewound { rewind_to } => {
                             // `rewind_to` is the first canonical block to re-fetch (inclusive).
@@ -388,6 +469,15 @@ pub async fn native_transfer_block_fetch(
                             continue;
                         }
                     }
+                } else {
+                    // Nothing to push: we are already at (or behind) the head-trimmed
+                    // tip, so historical backfill is finished. Mark ourselves caught up
+                    // even though no range went out, so the next range that arrives is
+                    // tagged live. Without this, when two or more blocks land before the
+                    // next poll the catch-up range would start below the tip, be tagged
+                    // historical by `range_is_live`, and `live_indexed_only` streams
+                    // (plus `in_live_indexing()`) would drop those live native transfers.
+                    caught_up = true;
                 }
 
                 if end_block.is_some() && block > end_block.expect("must have block") {
@@ -406,11 +496,36 @@ pub async fn native_transfer_block_fetch(
     }
 }
 
+/// Public API shim: keeps the pre-#208 `Receiver<U64>` signature so external
+/// callers are unaffected. Every block is treated as historical (the behaviour
+/// before live tagging existed). The live-aware pipeline calls
+/// [`native_transfer_block_processor_inner`] with a `(U64, bool)` channel.
 pub async fn native_transfer_block_processor(
     network_name: String,
     provider: Arc<dyn ChainProvider>,
     config: Arc<TraceProcessingConfig>,
     mut block_rx: mpsc::Receiver<U64>,
+) -> Result<(), ProcessEventError> {
+    let (inner_tx, inner_rx) = mpsc::channel::<(U64, bool)>(NATIVE_TRANSFER_BRIDGE_CHANNEL_SIZE);
+    let forward = tokio::spawn(async move {
+        while let Some(block) = block_rx.recv().await {
+            // Historical pass: the compat entry point carries no phase.
+            if inner_tx.send((block, false)).await.is_err() {
+                break;
+            }
+        }
+    });
+    let result =
+        native_transfer_block_processor_inner(network_name, provider, config, inner_rx).await;
+    let _ = forward.await;
+    result
+}
+
+pub(crate) async fn native_transfer_block_processor_inner(
+    network_name: String,
+    provider: Arc<dyn ChainProvider>,
+    config: Arc<TraceProcessingConfig>,
+    mut block_rx: mpsc::Receiver<(U64, bool)>,
 ) -> Result<(), ProcessEventError> {
     // Set the concurrency used to make requests based on the method.
     //
@@ -419,7 +534,8 @@ pub async fn native_transfer_block_processor(
     let (initial_concurrent_requests, limit_concurrent_requests) = (5, RECOMMENDED_RPC_CHUNK_SIZE);
 
     let mut concurrent_requests: usize = initial_concurrent_requests;
-    let mut buffer: Vec<U64> = Vec::with_capacity(limit_concurrent_requests);
+    // Each entry pairs a block number with whether it belongs to the live pass.
+    let mut buffer: Vec<(U64, bool)> = Vec::with_capacity(limit_concurrent_requests);
 
     loop {
         if !is_running() || config.cancel_token.is_cancelled() {
@@ -439,11 +555,19 @@ pub async fn native_transfer_block_processor(
             continue;
         }
 
-        let processed_block = native_transfer_block_consumer(
+        // A batch is live only if every block in it is from the live pass. The
+        // producer pushes all historical blocks before any live one, so this is
+        // all-or-nothing except for the single handoff batch, which we treat as
+        // historical rather than publish backfill to `live_indexed_only` streams.
+        let batch_is_live = buffer[..recv].iter().all(|(_, live)| *live);
+        let block_numbers: Vec<U64> = buffer[..recv].iter().map(|(num, _)| *num).collect();
+
+        let processed_block = native_transfer_block_consumer_inner(
             provider.clone(),
-            &buffer[..recv],
+            &block_numbers,
             &network_name,
             &config,
+            batch_is_live,
         )
         .await;
 
@@ -475,8 +599,8 @@ pub async fn native_transfer_block_processor(
                 warn!(
                     "Could not process '{}' block requests for {}..{}, Retrying in 500ms: {}",
                     network_name,
-                    &buffer.first().map(|n| n.as_limbs()[0]).unwrap_or_else(|| 0),
-                    &buffer.last().map(|n| n.as_limbs()[0]).unwrap_or_else(|| 0),
+                    &buffer.first().map(|n| n.0.as_limbs()[0]).unwrap_or_else(|| 0),
+                    &buffer.last().map(|n| n.0.as_limbs()[0]).unwrap_or_else(|| 0),
                     e.to_string(),
                 );
             }
@@ -513,12 +637,29 @@ async fn provider_trace_call(
     }
 }
 
-/// Index native transfers via batched rpc block call method
+/// Index native transfers via batched rpc block call method.
+///
+/// Public API shim: keeps the pre-#208 signature (no phase argument) so external
+/// callers are unaffected. Delivers the batch as historical, which is what this
+/// entry point did before live tagging existed. The live-aware pipeline calls
+/// [`native_transfer_block_consumer_inner`] directly.
 pub async fn native_transfer_block_consumer(
     provider: Arc<dyn ChainProvider>,
     block_numbers: &[U64],
     network_name: &str,
     config: &Arc<TraceProcessingConfig>,
+) -> Result<(), ProcessEventError> {
+    native_transfer_block_consumer_inner(provider, block_numbers, network_name, config, false).await
+}
+
+/// Index native transfers via batched rpc block call method, tagging delivery with
+/// `is_live` so `live_indexed_only` streams and `in_live_indexing()` see the pass.
+async fn native_transfer_block_consumer_inner(
+    provider: Arc<dyn ChainProvider>,
+    block_numbers: &[U64],
+    network_name: &str,
+    config: &Arc<TraceProcessingConfig>,
+    is_live: bool,
 ) -> Result<(), ProcessEventError> {
     let blocks = provider.get_block_by_number_batch(block_numbers, true).await?;
     let (from_block, to_block) = block_numbers
@@ -566,11 +707,14 @@ pub async fn native_transfer_block_consumer(
             TraceResult::new_block(b, network_name, provider.chain().id(), from_block, to_block)
         })
         .collect::<Vec<_>>();
-    config.trigger_event(blocks).await;
+    crate::indexing_phase::with_indexing_phase(is_live, async {
+        config.trigger_event(blocks).await;
 
-    if !native_transfers.is_empty() {
-        config.trigger_event(native_transfers).await;
-    }
+        if !native_transfers.is_empty() {
+            config.trigger_event(native_transfers).await;
+        }
+    })
+    .await;
 
     evm_trace_update_progress_and_last_synced_task(
         config.clone(),
@@ -931,8 +1075,14 @@ mod tests {
         let config = make_trace_config_async().await;
         let block_numbers = vec![U64::from(10), U64::from(11)];
 
-        let result =
-            native_transfer_block_consumer(provider, &block_numbers, "ethereum", &config).await;
+        let result = native_transfer_block_consumer_inner(
+            provider,
+            &block_numbers,
+            "ethereum",
+            &config,
+            false,
+        )
+        .await;
 
         assert!(result.is_ok(), "Expected Ok when no blocks are returned");
     }
@@ -955,8 +1105,14 @@ mod tests {
         let provider = Arc::new(MockChainProvider::new(1).with_blocks(vec![transfer_block]));
         let config = make_trace_config_async().await;
 
-        let result =
-            native_transfer_block_consumer(provider, &[U64::from(42)], "ethereum", &config).await;
+        let result = native_transfer_block_consumer_inner(
+            provider,
+            &[U64::from(42)],
+            "ethereum",
+            &config,
+            false,
+        )
+        .await;
 
         assert!(result.is_ok(), "Consumer should succeed when a native transfer block is present");
     }
@@ -982,6 +1138,119 @@ mod tests {
         assert_eq!(contracts.len(), 13);
         // 0x8007 is intentionally missing (not a system contract used in transfers)
         assert!(!contracts.contains(&"0x0000000000000000000000000000000000008007".parse().unwrap()));
+    }
+
+    #[test]
+    fn range_is_live_marks_the_tip_range_live_without_a_prior_catch_up() {
+        // Mid-backfill: the range starts below the tip, so it is historical.
+        assert!(!range_is_live(false, U64::from(5), U64::from(10)));
+        // First boot at the head / restart already at the tip: the range starts
+        // at the tip with nothing behind it, so it is the live pass even though
+        // no earlier range flipped `caught_up`. Previously it went out tagged
+        // historical and `live_indexed_only` destinations dropped those live
+        // native transfers.
+        assert!(range_is_live(false, U64::from(10), U64::from(10)));
+        // A range starting past the trimmed tip is live too.
+        assert!(range_is_live(false, U64::from(11), U64::from(10)));
+        // Once caught up, every later range stays live regardless of its start.
+        assert!(range_is_live(true, U64::from(5), U64::from(10)));
+    }
+
+    #[tokio::test]
+    async fn push_range_tags_each_block_with_the_live_flag() {
+        // Historical backfill ranges carry `false`; live-pass ranges carry `true`.
+        // This is the signal `live_indexed_only` streams and `in_live_indexing()`
+        // ultimately read, so every block in the range must be tagged.
+        let (tx, mut rx) = mpsc::channel::<(U64, bool)>(64);
+
+        push_range(&tx, U64::from(1), U64::from(3), false).await;
+        push_range(&tx, U64::from(4), U64::from(4), true).await;
+        drop(tx);
+
+        let mut received = Vec::new();
+        while let Some(item) = rx.recv().await {
+            received.push(item);
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                (U64::from(1), false),
+                (U64::from(2), false),
+                (U64::from(3), false),
+                (U64::from(4), true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_poll_marks_us_caught_up_so_a_later_multi_block_range_is_live() {
+        use crate::event::callback_registry::TraceCallbackRegistry;
+
+        // Blocks 100..=105 exist, but the head starts pinned at 100.
+        let blocks: Vec<_> = (100..=105)
+            .map(|n| make_block_with_parent(n, b256(n as u8), b256((n - 1) as u8)))
+            .collect();
+        let mock = Arc::new(MockChainProvider::new(1).with_blocks(blocks));
+        mock.set_head(100);
+        let provider: Arc<dyn ChainProvider> = mock.clone();
+
+        let (tx, mut rx) = mpsc::channel::<(U64, bool)>(64);
+        let cancel = CancellationToken::new();
+        let fetch_cancel = cancel.clone();
+
+        // start_block == head, so the first poll has nothing to push (block <= last_seen)
+        // and latches `caught_up` through the idle branch.
+        let handle = tokio::spawn(async move {
+            let _ = native_transfer_block_fetch_inner(
+                provider,
+                tx,
+                U64::from(100u64),
+                None,
+                U64::ZERO,
+                "ethereum".to_string(),
+                fetch_cancel,
+                #[cfg(feature = "postgres")]
+                None,
+                "test".to_string(),
+                None,
+                #[cfg(feature = "clickhouse")]
+                None,
+                Arc::new(TraceCallbackRegistry::new()),
+            )
+            .await;
+        });
+
+        // Let at least one idle poll run (the loop polls every 200ms) so `caught_up`
+        // latches true, then land five new blocks at once.
+        sleep(Duration::from_millis(600)).await;
+        mock.set_head(105);
+
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            let item = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("timed out waiting for the live range")
+                .expect("channel closed before the live range arrived");
+            received.push(item);
+        }
+        cancel.cancel();
+        let _ = handle.await;
+
+        // The whole 101..=105 catch-up range must be tagged live. Before the idle
+        // latch, this multi-block first-live range started below the tip and
+        // `range_is_live` tagged it historical, so `live_indexed_only` streams
+        // dropped those native transfers.
+        assert_eq!(
+            received,
+            vec![
+                (U64::from(101), true),
+                (U64::from(102), true),
+                (U64::from(103), true),
+                (U64::from(104), true),
+                (U64::from(105), true),
+            ]
+        );
     }
 
     // ----------------------------------------------------------------------

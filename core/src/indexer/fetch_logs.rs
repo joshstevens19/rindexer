@@ -77,6 +77,20 @@ pub struct FetchLogsResult {
     pub reorg: Option<ReorgInfo>,
 }
 
+/// A fetched batch paired with the pass that produced it.
+///
+/// Kept crate-internal so the public [`FetchLogsResult`] shape stays exactly what
+/// external code can construct: the historic/live split is an implementation detail
+/// of the fetch pipeline, so it rides alongside the batch on the internal channel
+/// rather than as a field on `FetchLogsResult`.
+pub(crate) struct FetchedBatch {
+    pub(crate) result: FetchLogsResult,
+    /// True when the batch comes from the live-indexing pass (new blocks at the
+    /// head); false during historical backfill. Drives `live_indexed_only` stream
+    /// destinations and `rindexer::in_live_indexing()`.
+    pub(crate) is_live: bool,
+}
+
 /// The last block a fetch of `..=to_block` that returned `logs` covers. With logs the stream
 /// fetches again from the block after the last log, so the blocks after it are not covered
 /// yet: reporting them would let progress (and `BlockIndexingCompleted`) pass blocks whose
@@ -92,8 +106,7 @@ pub fn fetch_logs_stream(
     force_no_live_indexing: bool,
     reorg_coordinator: Option<Arc<Mutex<ReorgCoordinator>>>,
     trace_registry: Option<Arc<TraceCallbackRegistry>>,
-) -> impl tokio_stream::Stream<Item = Result<FetchLogsResult, Box<dyn Error + Send>>> + Send + Unpin
-{
+) -> impl tokio_stream::Stream<Item = Result<FetchedBatch, Box<dyn Error + Send>>> + Send + Unpin {
     // If the sink is slower than the producer it can lead to unbounded memory growth and
     // a system OOM kill.
     //
@@ -247,6 +260,9 @@ pub fn fetch_logs_stream(
                         let Some(batch) = batch else { break };
                         for r in buffer.accept(batch) {
                             let failed = r.is_err();
+                            // Parallel fetch is historical backfill only, so tag every
+                            // forwarded batch as not-live.
+                            let r = r.map(|result| FetchedBatch { result, is_live: false });
                             // The consumer stops at the first error. Returning drops
                             // `worker_rx`, which stops the dispatcher and the workers too.
                             if reorder_tx.send(r).await.is_err() || failed {
@@ -482,7 +498,7 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
     timestamps: bool,
     block_clock: BlockClock,
     cached_provider: &P,
-    tx: &mpsc::Sender<Result<FetchLogsResult, Box<dyn Error + Send>>>,
+    tx: &mpsc::Sender<Result<FetchedBatch, Box<dyn Error + Send>>>,
     topic_id: &B256,
     current_filter: RindexerEventFilter,
     max_block_range_limitation: Option<U64>,
@@ -572,11 +588,14 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
             if timestamps {
                 match block_clock.attach_log_timestamps(logs).await {
                     Ok(logs) => {
-                        sender.send(Ok(FetchLogsResult {
-                            logs,
-                            from_block,
-                            to_block: covered_to,
-                            reorg: None,
+                        sender.send(Ok(FetchedBatch {
+                            result: FetchLogsResult {
+                                logs,
+                                from_block,
+                                to_block: covered_to,
+                                reorg: None,
+                            },
+                            is_live: false,
                         }));
                     }
                     Err(error) => {
@@ -597,11 +616,9 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
                     }
                 }
             } else {
-                sender.send(Ok(FetchLogsResult {
-                    logs,
-                    from_block,
-                    to_block: covered_to,
-                    reorg: None,
+                sender.send(Ok(FetchedBatch {
+                    result: FetchLogsResult { logs, from_block, to_block: covered_to, reorg: None },
+                    is_live: false,
                 }));
             }
 
@@ -1548,7 +1565,7 @@ async fn live_indexing_stream(
     timestamps: bool,
     block_clock: BlockClock,
     cached_provider: Arc<dyn ChainProvider>,
-    tx: &mpsc::Sender<Result<FetchLogsResult, Box<dyn Error + Send>>>,
+    tx: &mpsc::Sender<Result<FetchedBatch, Box<dyn Error + Send>>>,
     last_seen_block_number: U64,
     topic_id: &B256,
     reorg_safe_distance: &U64,
@@ -1671,11 +1688,14 @@ async fn live_indexing_stream(
             }
 
             let _ = tx
-                .send(Ok(FetchLogsResult {
-                    logs: vec![],
-                    from_block: U64::from(fork_block),
-                    to_block: U64::from(fork_block),
-                    reorg: Some(reth_reorg),
+                .send(Ok(FetchedBatch {
+                    result: FetchLogsResult {
+                        logs: vec![],
+                        from_block: U64::from(fork_block),
+                        to_block: U64::from(fork_block),
+                        reorg: Some(reth_reorg),
+                    },
+                    is_live: true,
                 }))
                 .await;
 
@@ -1916,11 +1936,14 @@ async fn live_indexing_stream(
                                         from_block
                                     );
                                 if let Err(e) = tx
-                                    .send(Ok(FetchLogsResult {
-                                        logs: Vec::new(),
-                                        from_block,
-                                        to_block,
-                                        reorg: None,
+                                    .send(Ok(FetchedBatch {
+                                        result: FetchLogsResult {
+                                            logs: Vec::new(),
+                                            from_block,
+                                            to_block,
+                                            reorg: None,
+                                        },
+                                        is_live: true,
                                     }))
                                     .await
                                 {
@@ -2089,17 +2112,22 @@ async fn live_indexing_stream(
                                                 }
                                             } else {
                                                 let _ = tx
-                                                    .send(Ok(FetchLogsResult {
-                                                        logs: vec![],
-                                                        from_block: U64::from(min_removed_block),
-                                                        to_block: U64::from(min_removed_block),
-                                                        reorg: Some(ReorgInfo {
-                                                            fork_block: U64::from(
+                                                    .send(Ok(FetchedBatch {
+                                                        result: FetchLogsResult {
+                                                            logs: vec![],
+                                                            from_block: U64::from(
                                                                 min_removed_block,
                                                             ),
-                                                            depth,
-                                                            affected_tx_hashes: vec![],
-                                                        }),
+                                                            to_block: U64::from(min_removed_block),
+                                                            reorg: Some(ReorgInfo {
+                                                                fork_block: U64::from(
+                                                                    min_removed_block,
+                                                                ),
+                                                                depth,
+                                                                affected_tx_hashes: vec![],
+                                                            }),
+                                                        },
+                                                        is_live: true,
                                                     }))
                                                     .await;
                                             }
@@ -2158,11 +2186,14 @@ async fn live_indexing_stream(
                                         };
 
                                         if let Err(e) = tx
-                                            .send(Ok(FetchLogsResult {
-                                                logs,
-                                                from_block,
-                                                to_block: covered_to,
-                                                reorg: None,
+                                            .send(Ok(FetchedBatch {
+                                                result: FetchLogsResult {
+                                                    logs,
+                                                    from_block,
+                                                    to_block: covered_to,
+                                                    reorg: None,
+                                                },
+                                                is_live: true,
                                             }))
                                             .await
                                         {
@@ -3190,7 +3221,7 @@ mod tests {
             )
             .await
             .expect("next range");
-            let batch = rx.try_recv().unwrap().unwrap();
+            let batch = rx.try_recv().unwrap().unwrap().result;
             assert_eq!(batch.logs, if shared && end == TIP { logs } else { Vec::new() });
             assert_eq!(batch.to_block, U64::from(end));
             assert_eq!(next.next.from_block(), U64::from(end + 1));
@@ -3276,7 +3307,8 @@ mod tests {
         .await
         .expect("should return next range");
 
-        let batch = rx.recv().await.expect("a dispatched batch").expect("a successful batch");
+        let batch =
+            rx.recv().await.expect("a dispatched batch").expect("a successful batch").result;
         assert_eq!((batch.from_block, batch.to_block), (U64::from(100), U64::from(175)));
         assert_eq!(result.next.from_block(), batch.to_block + U64::from(1));
     }
@@ -3312,7 +3344,8 @@ mod tests {
             .recv()
             .await
             .expect("historic fetch should dispatch its result")
-            .expect("historic fetch should dispatch successful logs");
+            .expect("historic fetch should dispatch successful logs")
+            .result;
         let positions = fetched
             .logs
             .iter()
@@ -3405,7 +3438,7 @@ mod tests {
                 .expect("timestamp retries should be bounded")
                 .expect("the historical stream should report its result");
             if omissions < 3 {
-                let fetched = first.expect("temporary null blocks should be retried");
+                let fetched = first.expect("temporary null blocks should be retried").result;
                 assert_eq!(fetched.logs.len(), 1);
                 assert_eq!(fetched.logs[0].block_number, Some(100));
                 assert_eq!(fetched.logs[0].block_timestamp, Some(2000));
@@ -3525,7 +3558,8 @@ mod tests {
         let fetched = rx
             .try_recv()
             .expect("the successful retry should dispatch its logs")
-            .expect("the retry should dispatch a successful result");
+            .expect("the retry should dispatch a successful result")
+            .result;
 
         assert_eq!(fetched.logs.len(), 1);
         assert_eq!(fetched.logs[0].block_timestamp, Some(0));
@@ -4061,7 +4095,7 @@ mod tests {
         let first_batch = async {
             loop {
                 let batch = rx.recv().await.expect("the live loop sends a batch");
-                let batch = batch.expect("a batch rather than an error");
+                let batch = batch.expect("a batch rather than an error").result;
                 if accept(&batch) {
                     cancel_token.cancel();
                     break (batch, Instant::now());
@@ -4128,7 +4162,7 @@ mod tests {
         let first_batch = async {
             let batch = rx.recv().await.expect("the live loop sends a batch");
             cancel_token.cancel();
-            batch.expect("a batch rather than an error").logs
+            batch.expect("a batch rather than an error").result.logs
         };
         let (_, logs) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(stream, first_batch)
@@ -4665,7 +4699,7 @@ mod tests {
         disable_logs_bloom_checks: bool,
     ) -> Vec<(u64, u64)> {
         let cancel_token = CancellationToken::new();
-        let (tx, mut rx) = mpsc::channel::<Result<FetchLogsResult, Box<dyn Error + Send>>>(4);
+        let (tx, mut rx) = mpsc::channel::<Result<FetchedBatch, Box<dyn Error + Send>>>(4);
         let block_clock = BlockClock::new(None, None, provider.clone());
         let registry = EventCallbackRegistry::default();
         let consumer_cancel = cancel_token.clone();
@@ -4674,7 +4708,8 @@ mod tests {
         let consumer = async move {
             let mut delivered = Vec::new();
             let _ = tokio::time::timeout(Duration::from_secs(60), async {
-                while let Some(Ok(result)) = rx.recv().await {
+                while let Some(Ok(batch)) = rx.recv().await {
+                    let result = batch.result;
                     let range = (result.from_block.to::<u64>(), result.to_block.to::<u64>());
                     delivered.push(range);
                     if range.1 >= until {
@@ -5458,7 +5493,11 @@ mod tests {
         /// Everything the history stream hands its consumer, one line per item.
         async fn run_history(provider: &Arc<RecordingLiveProvider>) -> Vec<String> {
             let config = history_config(provider.clone()).await;
-            fetch_logs_stream(config, false, None, None).map(describe).collect().await
+            fetch_logs_stream(config, false, None, None)
+                .map(|r| r.map(|b| b.result))
+                .map(describe)
+                .collect()
+                .await
         }
 
         /// Runs one parallel worker over blocks 100..=500. Returns its final batch, and whether
@@ -6023,8 +6062,11 @@ mod tests {
             let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
             let config = parallel_history_config(provider.clone()).await;
 
-            let published: Vec<String> =
-                fetch_logs_stream(config, false, None, None).map(describe).collect().await;
+            let published: Vec<String> = fetch_logs_stream(config, false, None, None)
+                .map(|r| r.map(|b| b.result))
+                .map(describe)
+                .collect()
+                .await;
 
             assert_eq!(
                 published,
@@ -6045,8 +6087,11 @@ mod tests {
             let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
             let config = parallel_history_config(provider.clone()).await;
 
-            let published: Vec<String> =
-                fetch_logs_stream(config, false, None, None).map(describe).collect().await;
+            let published: Vec<String> = fetch_logs_stream(config, false, None, None)
+                .map(|r| r.map(|b| b.result))
+                .map(describe)
+                .collect()
+                .await;
 
             assert!(published.is_empty(), "{published:?}");
             assert!(
@@ -6070,8 +6115,11 @@ mod tests {
             let (logs, _guard) = CapturedLogs::install_at(tracing::Level::INFO);
             let config = parallel_history_config(provider.clone()).await;
 
-            let published: Vec<String> =
-                fetch_logs_stream(config, false, None, None).map(describe).collect().await;
+            let published: Vec<String> = fetch_logs_stream(config, false, None, None)
+                .map(|r| r.map(|b| b.result))
+                .map(describe)
+                .collect()
+                .await;
 
             assert!(provider.ranges().contains(&(1100, 2099)), "{:?}", provider.ranges());
             assert!(
