@@ -567,10 +567,10 @@ pub async fn native_transfer_block_consumer(
             TraceResult::new_block(b, network_name, provider.chain().id(), from_block, to_block)
         })
         .collect::<Vec<_>>();
-    let mut result = config.trigger_event(blocks).await;
+    let mut result = config.try_trigger_event(blocks).await;
 
     if result.is_ok() && !native_transfers.is_empty() {
-        result = config.trigger_event(native_transfers).await;
+        result = config.try_trigger_event(native_transfers).await;
     }
 
     if result.is_ok() {
@@ -673,7 +673,7 @@ pub async fn native_transfer_block_consumer_debug(
     let _writer_guard = writer_barrier.read().await;
 
     indexing_event_processing();
-    if config.trigger_event(native_transfers).await.is_ok() {
+    if config.try_trigger_event(native_transfers).await.is_ok() {
         evm_trace_update_progress_and_last_synced_task(config, to_block, indexing_event_processed)
             .await;
     } else {

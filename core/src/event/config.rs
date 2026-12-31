@@ -476,8 +476,16 @@ pub struct TraceProcessingConfig {
 }
 
 impl TraceProcessingConfig {
-    pub async fn trigger_event(&self, fn_data: Vec<TraceResult>) -> Result<(), String> {
+    pub async fn trigger_event(&self, fn_data: Vec<TraceResult>) {
         // Trigger events for all registered events in this network's registry
+        for event in &self.registry.events {
+            let _ = self.registry.trigger_event(&event.id, fn_data.clone()).await;
+        }
+    }
+
+    /// Like `trigger_event`, but returns the error of a refused callback, so that the caller can
+    /// leave the last synced block where it is.
+    pub(crate) async fn try_trigger_event(&self, fn_data: Vec<TraceResult>) -> Result<(), String> {
         for event in &self.registry.events {
             self.registry.trigger_event(&event.id, fn_data.clone()).await?;
         }
