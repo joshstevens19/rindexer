@@ -22,6 +22,8 @@
 
 - fix: streams no longer publish a message with an empty `event_data` when `conditions` match none of the events. Before, webhooks, SNS, RabbitMQ, Kafka, Redis and Cloudflare Queues got one for every block whose events were all filtered out, and also one ahead of a single event larger than 75 KB
 
+- fix: a chat with several `messages` for the same `event_name`, each with its own `filter_expression` or `conditions`, now sends every one that matches, on Telegram, Discord, Slack, Twilio, PagerDuty and OpsGenie. Before, only the first one in the list was used and the others were ignored without a warning. If your `rindexer.yaml` has such extra entries that you do not want, remove them
+
 ### Features
 -------------------------------------------------
 - feat: **Stream only live events** — set `live_indexed_only: true` on a stream destination (webhook, SNS topic, Kafka topic, Redis stream, RabbitMQ exchange, Cloudflare queue) to skip historical backfill for that destination. Unset, historical events are still published. Rust handlers can call `rindexer::in_live_indexing()` (`false` during backfill, `true` on the live pass) without a signature change ([#208](https://github.com/joshstevens19/rindexer/issues/208)).
