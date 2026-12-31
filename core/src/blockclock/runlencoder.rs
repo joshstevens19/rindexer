@@ -542,8 +542,8 @@ impl DeltaEncoder {
         // Prepare output
         let mut output = BTreeMap::new();
 
-        // Use latest checkpoint <= max requested block
-        let start_block = *requested.last().unwrap();
+        // Use latest checkpoint <= min requested block so no requested block is skipped
+        let start_block = requested[0];
         let (mut bnum, mut agg_ts, run_idx) =
             if let Some((&checkpoint, &(idx, ts))) = self.index.range(..=start_block).last() {
                 (checkpoint, ts, idx)
@@ -563,7 +563,7 @@ impl DeltaEncoder {
                     // Earlier than current run start — should not happen
                     req_idx += 1;
                     continue;
-                } else if blk < end {
+                } else if blk <= end {
                     let offset = blk - bnum;
                     output.insert(blk, agg_ts + run.delta * offset);
                     req_idx += 1;
@@ -679,6 +679,44 @@ mod tests {
         assert_eq!(reloaded.get_block_timestamp(&4), Some(31));
         assert_eq!(reloaded.get_block_timestamp(&5), Some(32));
         assert_eq!(reloaded.get_block_timestamp(&6), None);
+    }
+
+    fn encoder_with_blocks(blocks: Vec<(u64, u64)>) -> DeltaEncoder {
+        let mut encoder = DeltaEncoder {
+            network: 99,
+            rpc: None,
+            file_path: tempdir().unwrap().keep().join("block-deltas"),
+            index: BTreeMap::new(),
+            encoded_deltas: EncodedDeltas::new(99),
+        };
+        encoder.encoded_deltas.genesis_timestamp = Some(0);
+        encoder.encode_deltas(blocks).unwrap();
+        encoder
+    }
+
+    #[test]
+    fn test_get_block_timestamps_includes_max_block() {
+        let encoder = encoder_with_blocks(vec![(1, 10), (2, 20), (3, 30), (4, 31), (5, 32)]);
+
+        let timestamps = encoder.get_block_timestamps(&[0, 1, 2, 3, 4, 5, 6]);
+
+        let expected: BTreeMap<u64, u64> =
+            BTreeMap::from([(0, 0), (1, 10), (2, 20), (3, 30), (4, 31), (5, 32)]);
+        assert_eq!(timestamps, expected);
+        for (block, ts) in &timestamps {
+            assert_eq!(encoder.get_block_timestamp(block), Some(*ts));
+        }
+    }
+
+    #[test]
+    fn test_get_block_timestamps_resolves_blocks_before_last_checkpoint() {
+        let mut encoder = encoder_with_blocks(vec![(1, 10), (2, 20), (3, 30), (4, 31), (5, 32)]);
+        // Checkpoints at block 0 and block 3 (start of the second run).
+        encoder.build_index(3);
+
+        let timestamps = encoder.get_block_timestamps(&[1, 4]);
+
+        assert_eq!(timestamps, BTreeMap::from([(1, 10), (4, 31)]));
     }
 
     /// E2E Test
