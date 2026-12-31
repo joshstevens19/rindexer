@@ -103,6 +103,18 @@ async fn push_range(block_tx: &mpsc::Sender<(U64, bool)>, last: U64, latest: U64
     }
 }
 
+/// Whether a pushed range belongs to the live pass rather than historical backfill.
+///
+/// True once we have caught up to the chain tip: either a previous range already
+/// reached it (`already_caught_up`), or this range begins at the (head-trimmed)
+/// `tip` and so has no history behind it to backfill. The latter case is the fix for
+/// a restart that resumes at `last_synced + 1` already at the tip, and a first boot at
+/// the head — where the first live range would otherwise be tagged historical and a
+/// `live_indexed_only` destination (plus `in_live_indexing()`) would drop it.
+fn range_is_live(already_caught_up: bool, from_block: U64, tip: U64) -> bool {
+    already_caught_up || from_block >= tip
+}
+
 /// Result of a reorg check over a pending block range.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NativeTransferReorgOutcome {
@@ -374,7 +386,12 @@ pub async fn native_transfer_block_fetch(
                         NativeTransferReorgOutcome::Canonical
                         | NativeTransferReorgOutcome::NoCoordinator => {
                             debug!("Pushing trace blocks {} - {}", from_block, to_block);
-                            push_range(&block_tx, from_block, to_block, caught_up).await;
+                            // Decide liveness before the push: a range that begins at the
+                            // (head-trimmed) tip has no history behind it, so it is already
+                            // the live pass even if no earlier range flipped `caught_up`
+                            // (restart resuming at the tip, first boot at the head).
+                            let live = range_is_live(caught_up, from_block, block);
+                            push_range(&block_tx, from_block, to_block, live).await;
                             last_seen_block = to_block;
                             // Reaching the (head-trimmed) tip means the historical
                             // backfill is done; subsequent ranges are the live pass.
@@ -1006,6 +1023,22 @@ mod tests {
         assert_eq!(contracts.len(), 13);
         // 0x8007 is intentionally missing (not a system contract used in transfers)
         assert!(!contracts.contains(&"0x0000000000000000000000000000000000008007".parse().unwrap()));
+    }
+
+    #[test]
+    fn range_is_live_marks_the_tip_range_live_without_a_prior_catch_up() {
+        // Mid-backfill: the range starts below the tip, so it is historical.
+        assert!(!range_is_live(false, U64::from(5), U64::from(10)));
+        // First boot at the head / restart already at the tip: the range starts
+        // at the tip with nothing behind it, so it is the live pass even though
+        // no earlier range flipped `caught_up`. This is the case josh flagged —
+        // previously it went out tagged historical and `live_indexed_only`
+        // destinations dropped those live native transfers.
+        assert!(range_is_live(false, U64::from(10), U64::from(10)));
+        // A range starting past the trimmed tip is live too.
+        assert!(range_is_live(false, U64::from(11), U64::from(10)));
+        // Once caught up, every later range stays live regardless of its start.
+        assert!(range_is_live(true, U64::from(5), U64::from(10)));
     }
 
     #[tokio::test]

@@ -78,7 +78,10 @@ pub struct FetchLogsResult {
     /// True when this batch comes from the live-indexing pass (new blocks at the
     /// head). False during historical backfill. Drives `live_indexed_only` stream
     /// destinations and `rindexer::in_live_indexing()`.
-    pub is_live: bool,
+    ///
+    /// Crate-internal: the historic/live split is an implementation detail of the
+    /// fetch pipeline, not part of the public `FetchLogsResult` shape.
+    pub(crate) is_live: bool,
 }
 
 /// The last block a fetch of `..=to_block` that returned `logs` covers. With logs the stream
