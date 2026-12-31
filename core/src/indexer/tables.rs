@@ -4909,19 +4909,14 @@ fn extract_row_metadata(row: &TableRowData) -> Option<(u64, u64, u64)> {
         Some(EthereumSqlTypeWrapper::U64BigInt(n)) => *n,
         _ => return None,
     };
-    let tx_index: u64 = match row.columns.get("tx_index") {
-        Some(EthereumSqlTypeWrapper::U64(n)) => *n,
-        Some(EthereumSqlTypeWrapper::U64BigInt(n)) => *n,
-        Some(EthereumSqlTypeWrapper::U32(n)) => (*n).into(),
+    // `rindexer_sequence_id` also holds the position of the event in its block
+    let position = match row.columns.get(injected_columns::RINDEXER_SEQUENCE_ID) {
+        Some(EthereumSqlTypeWrapper::U128(id)) => {
+            id.saturating_sub(compute_sequence_id(block_number, 0, 0)) as u64
+        }
         _ => 0,
     };
-    let log_index: u64 = match row.columns.get("log_index") {
-        Some(EthereumSqlTypeWrapper::U64(n)) => *n,
-        Some(EthereumSqlTypeWrapper::U64BigInt(n)) => *n,
-        Some(EthereumSqlTypeWrapper::U32(n)) => (*n).into(),
-        _ => 0,
-    };
-    Some((block_number, tx_index, log_index))
+    Some((block_number, position / 100_000, position % 100_000))
 }
 
 /// Build where_key string and collect journal value rows for non-reversible operations.
