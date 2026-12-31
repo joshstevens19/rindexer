@@ -6,6 +6,8 @@
 ### Bug fixes
 -------------------------------------------------
 
+- fix: a chat with several `messages` for the same `event_name`, each with its own `filter_expression` or `conditions`, now sends every one that matches, on Telegram, Discord, Slack, Twilio, PagerDuty and OpsGenie. Before, only the first one in the list was used and the others were ignored without a warning. If your `rindexer.yaml` has such extra entries that you do not want, remove them
+
 ### Features
 -------------------------------------------------
 
