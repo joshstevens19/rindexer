@@ -476,7 +476,7 @@ pub struct GetLogsSettings {
     pub address_filtering: AddressFiltering,
 }
 
-#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockPollFrequency {
     /// Poll the latest block a defined rate for a network. E.g. 500ms.
     PollRateMs { millis: u64 },
@@ -489,6 +489,26 @@ pub enum BlockPollFrequency {
     /// networks block rate and is shorthand for `/3`, however may change in the future to represent
     /// use cases where we want to balance speed of indexing with rpc use automatically.
     RpcOptimized,
+}
+
+/// Writes the same string forms `Deserialize` accepts, so a manifest written back to disk
+/// (`rindexer add contract`, `rindexer phantom`, ...) can still be read.
+impl Serialize for BlockPollFrequency {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            BlockPollFrequency::Rapid => serializer.serialize_str("rapid"),
+            BlockPollFrequency::RpcOptimized => serializer.serialize_str("optimized"),
+            BlockPollFrequency::Division { divisor } => {
+                serializer.serialize_str(&format!("/{divisor}"))
+            }
+            BlockPollFrequency::PollRateMs { millis } => {
+                serializer.serialize_str(&millis.to_string())
+            }
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for BlockPollFrequency {
@@ -841,6 +861,23 @@ mod tests {
             network.block_poll_frequency,
             Some(BlockPollFrequency::PollRateMs { millis: 100 })
         );
+    }
+
+    #[test]
+    fn block_poll_frequency_survives_a_manifest_round_trip() {
+        for value in ["rapid", "optimized", "/3", "1500"] {
+            let network: Network = serde_yaml::from_str(&format!(
+                "name: ethereum\nchain_id: 1\nrpc: https://mainnet.gateway.tenderly.co\nblock_poll_frequency: \"{value}\"\n"
+            ))
+            .unwrap();
+
+            let written = serde_yaml::to_string(&network).unwrap();
+            let reread: Network = serde_yaml::from_str(&written).unwrap_or_else(|e| {
+                panic!("`{value}` written as:\n{written}\nfailed to re-read: {e}")
+            });
+
+            assert_eq!(reread.block_poll_frequency, network.block_poll_frequency);
+        }
     }
 
     #[cfg(feature = "reth")]
