@@ -1892,6 +1892,7 @@ mod tests {
                 alias: None,
             }],
             delivery: None,
+            live_indexed_only: false,
         };
 
         let msg = sample_event_message(); // value: 100
@@ -1913,6 +1914,7 @@ mod tests {
             networks: vec!["ethereum".to_string()],
             events: vec![stream_event("Transfer")],
             delivery: None,
+            live_indexed_only: false,
         };
 
         let mut msg = sample_event_message();
