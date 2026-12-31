@@ -7,7 +7,10 @@ use crate::{
     helpers::is_relevant_block,
     indexer::{
         dependency::{ContractEventsDependenciesConfig, EventDependencies},
-        fetch_logs::{covered_to_block, fetch_logs_stream, EndpointSwitchWatcher, FetchLogsResult},
+        fetch_logs::{
+            covered_to_block, fetch_logs_stream, EndpointSwitchWatcher, FetchLogsResult,
+            FetchedBatch,
+        },
         heartbeat::{HeartbeatAction, HeartbeatTracker},
         last_synced::update_progress_and_last_synced_task,
         progress::IndexingEventProgressStatus,
@@ -116,10 +119,11 @@ async fn process_event_logs(
         config: &Arc<EventProcessingConfig>,
         permits: &Arc<Semaphore>,
         result: FetchLogsResult,
+        is_live: bool,
         block_until_indexed: bool,
         in_flight: &mut FuturesUnordered<JoinHandle<()>>,
     ) -> Result<(), Box<ProviderError>> {
-        let task = handle_logs_result(Arc::clone(config), permits.clone(), Ok(result))
+        let task = handle_logs_result(Arc::clone(config), permits.clone(), Ok(result), is_live)
             .await
             .map_err(|e| Box::new(ProviderError::CustomError(e.to_string())))?;
         if block_until_indexed {
@@ -142,24 +146,20 @@ async fn process_event_logs(
         // semantics require standalone delivery in order.
         let (mut coalesced_logs, mut final_from_block, mut final_to_block, batch_is_live) =
             match result {
-                Ok(fetch_result) => {
+                Ok(FetchedBatch { result: fetch_result, is_live }) => {
                     if fetch_result.reorg.is_some() {
                         dispatch_batch(
                             &config,
                             &callback_permits,
                             fetch_result,
+                            is_live,
                             block_until_indexed,
                             &mut in_flight,
                         )
                         .await?;
                         continue;
                     }
-                    (
-                        fetch_result.logs,
-                        fetch_result.from_block,
-                        fetch_result.to_block,
-                        fetch_result.is_live,
-                    )
+                    (fetch_result.logs, fetch_result.from_block, fetch_result.to_block, is_live)
                 }
                 Err(e) => {
                     return Err(Box::new(ProviderError::CustomError(e.to_string())));
@@ -173,7 +173,7 @@ async fn process_event_logs(
         let mut coalesced_count = 1usize;
         while coalesced_logs.len() < MAX_COALESCE_LOGS {
             match logs_stream.next().now_or_never() {
-                Some(Some(Ok(fetch_result))) => {
+                Some(Some(Ok(FetchedBatch { result: fetch_result, is_live }))) => {
                     if fetch_result.reorg.is_some() {
                         // Flush coalesced + reorg, then `continue 'outer` to
                         // rebuild coalescing state with fresh block-range vars
@@ -187,8 +187,8 @@ async fn process_event_logs(
                                 from_block: final_from_block,
                                 to_block: final_to_block,
                                 reorg: None,
-                                is_live: batch_is_live,
                             },
+                            batch_is_live,
                             block_until_indexed,
                             &mut in_flight,
                         )
@@ -197,6 +197,7 @@ async fn process_event_logs(
                             &config,
                             &callback_permits,
                             fetch_result,
+                            is_live,
                             block_until_indexed,
                             &mut in_flight,
                         )
@@ -209,7 +210,7 @@ async fn process_event_logs(
                     // all historical results before any live one, so in practice this
                     // only trips at the single handoff batch. Flush what we have, then
                     // dispatch the phase-changed result standalone.
-                    if fetch_result.is_live != batch_is_live {
+                    if is_live != batch_is_live {
                         dispatch_batch(
                             &config,
                             &callback_permits,
@@ -218,8 +219,8 @@ async fn process_event_logs(
                                 from_block: final_from_block,
                                 to_block: final_to_block,
                                 reorg: None,
-                                is_live: batch_is_live,
                             },
+                            batch_is_live,
                             block_until_indexed,
                             &mut in_flight,
                         )
@@ -228,6 +229,7 @@ async fn process_event_logs(
                             &config,
                             &callback_permits,
                             fetch_result,
+                            is_live,
                             block_until_indexed,
                             &mut in_flight,
                         )
@@ -266,8 +268,8 @@ async fn process_event_logs(
                 from_block: final_from_block,
                 to_block: final_to_block,
                 reorg: None,
-                is_live: batch_is_live,
             },
+            batch_is_live,
             block_until_indexed,
             &mut in_flight,
         )
@@ -855,18 +857,16 @@ async fn live_indexing_for_contract_event_dependencies(
                     let last_log = logs.last().cloned();
                     let covered_to = covered_to_block(&logs, to_block);
 
-                    let fetched_logs = Ok(FetchLogsResult {
-                        logs,
-                        from_block,
-                        to_block: covered_to,
-                        reorg: None,
-                        is_live: true,
-                    });
+                    let fetched_logs =
+                        Ok(FetchLogsResult { logs, from_block, to_block: covered_to, reorg: None });
 
+                    // Dependency-ordered live indexing: this path only runs for the
+                    // live pass, so tag the batch live.
                     let result = handle_logs_result(
                         Arc::clone(config),
                         callback_permits.clone(),
                         fetched_logs,
+                        true,
                     )
                     .await;
 
@@ -993,6 +993,11 @@ async fn handle_logs_result(
     config: Arc<EventProcessingConfig>,
     callback_permits: Arc<Semaphore>,
     result: Result<FetchLogsResult, Box<dyn std::error::Error + Send>>,
+    // Phase of this specific batch, carried alongside the result by the producer:
+    // historical backfill is `false`, the live-indexing pass is `true`. This is NOT
+    // `config.live_indexing()` — that is a static property that is already `true`
+    // during a live contract's historical backfill.
+    is_live: bool,
 ) -> Result<JoinHandle<()>, Box<dyn std::error::Error + Send>> {
     match result {
         Ok(result) => {
@@ -1002,11 +1007,7 @@ async fn handle_logs_result(
                 return Ok(tokio::spawn(async {}));
             }
 
-            // Phase of this specific batch, set by the producer: historical
-            // backfill is `false`, the live-indexing pass is `true`. This is NOT
-            // `config.live_indexing()` — that is a static property that is already
-            // `true` during a live contract's historical backfill.
-            let live = result.is_live;
+            let live = is_live;
 
             let writer_guard =
                 event_writer_barrier(&config.network_contract().network).read_owned().await;
