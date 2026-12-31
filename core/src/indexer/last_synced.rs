@@ -34,6 +34,13 @@ use tokio::{
 };
 use tracing::{debug, error};
 
+#[cfg(feature = "clickhouse")]
+tokio::task_local! {
+    /// The ClickHouse client of the running native transfer pipeline. `TraceProcessingConfig` is
+    /// public, so a new field there would break the code that builds one.
+    pub(crate) static TRACE_CLICKHOUSE: Option<Arc<ClickhouseClient>>;
+}
+
 async fn get_last_synced_block_number_file(
     full_path: &Path,
     contract_name: &str,
@@ -436,6 +443,21 @@ pub async fn evm_trace_update_progress_and_last_synced_task(
 
         if let Err(e) = result {
             error!("Error updating last synced trace block db: {:?}", e);
+        }
+    }
+
+    #[cfg(feature = "clickhouse")]
+    if let Ok(Some(clickhouse)) = TRACE_CLICKHOUSE.try_with(Option::clone) {
+        let schema =
+            generate_indexer_contract_schema_name(&config.indexer_name, &config.contract_name);
+        let table_name = generate_internal_event_table_name_no_shorten(&schema, "native_transfer");
+        let query = format!(
+            "INSERT INTO rindexer_internal.{table_name} (network, last_synced_block) VALUES ('{}', {to_block})",
+            config.network
+        );
+
+        if let Err(e) = clickhouse.execute(&query).await {
+            error!("Error updating last synced trace block clickhouse: {:?}", e);
         }
     }
 

@@ -1347,6 +1347,60 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "clickhouse")]
+    #[tokio::test]
+    async fn clickhouse_keeps_the_last_synced_block() {
+        use crate::{
+            indexer::last_synced::{get_last_synced_block_number, SyncConfig, TRACE_CLICKHOUSE},
+            manifest::core::Manifest,
+            setup_clickhouse,
+        };
+        use testcontainers::runners::AsyncRunner;
+        use testcontainers_modules::clickhouse::ClickHouse;
+
+        let container = ClickHouse::default().start().await.expect("failed to start clickhouse");
+        let port = container.get_host_port_ipv4(8123).await.expect("failed to get clickhouse port");
+        std::env::set_var("CLICKHOUSE_URL", format!("http://127.0.0.1:{port}"));
+        std::env::set_var("CLICKHOUSE_USER", "default");
+        std::env::set_var("CLICKHOUSE_PASSWORD", "");
+        std::env::set_var("CLICKHOUSE_DB", "default");
+
+        let manifest = r#"
+name: test
+project_type: no-code
+networks:
+  - { name: ethereum, chain_id: 1, rpc: "http://localhost:8545" }
+storage: { clickhouse: { enabled: true } }
+native_transfers: { networks: [{ network: ethereum }] }
+contracts: []
+"#;
+        let manifest: Manifest = serde_yaml::from_str(manifest).expect("the manifest must parse");
+        let config = make_trace_config_async().await;
+        let client = setup_clickhouse(&config.project_path, &manifest).await.expect("setup failed");
+        let clickhouse = Some(Arc::new(client));
+
+        let provider = Arc::new(MockChainProvider::new(1));
+        let blocks = [U64::from(7)];
+        let batch = native_transfer_block_consumer(provider, &blocks, "ethereum", &config);
+        TRACE_CLICKHOUSE.scope(clickhouse.clone(), batch).await.unwrap();
+
+        let last_synced_block = get_last_synced_block_number(SyncConfig {
+            project_path: &config.project_path,
+            #[cfg(feature = "postgres")]
+            postgres: &None,
+            clickhouse: &clickhouse,
+            csv_details: &None,
+            stream_details: &None,
+            contract_csv_enabled: false,
+            indexer_name: &config.indexer_name,
+            contract_name: &config.contract_name,
+            event_name: EVENT_NAME,
+            network: &config.network,
+        })
+        .await;
+        assert_eq!(last_synced_block, Some(U64::from(7)));
+    }
+
     // ----------------------------------------------------------------------
     // Reorg rewind behaviour
     // ----------------------------------------------------------------------

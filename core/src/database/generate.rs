@@ -478,6 +478,17 @@ pub fn generate_tables_for_indexer_sql_with_binary(
                 event_matching_name_on_other,
                 binary_storage,
             ));
+
+            if let Some(tables) = &indexer.native_transfers.tables {
+                let clashing_table_names =
+                    find_clashing_table_names(&contract_name, tables, &indexer.contracts);
+                sql.push_str(&generate_tables_sql(
+                    tables,
+                    &contract_name,
+                    &schema_name,
+                    &clashing_table_names,
+                ));
+            }
         }
         sql.push_str(&generate_internal_event_table_sql(&event_names, &schema_name, networks));
     }
