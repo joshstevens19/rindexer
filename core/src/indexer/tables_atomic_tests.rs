@@ -316,12 +316,17 @@ events:
 }
 
 /// `CREATE TABLE` for a manifest table, mirroring the private `generate_tables_sql`:
-/// `network`, the user columns (NOT NULL unless nullable, with defaults), the injected
-/// metadata columns, and a primary key from the `where` columns (or `rindexer_id` for
-/// insert-only tables).
+/// `network` unless cross-chain, the user columns (NOT NULL unless nullable, with defaults),
+/// the injected metadata columns, and a primary key from the `where` columns (or
+/// `rindexer_id` for insert-only tables).
 fn create_table_sql(runtime: &TableRuntime) -> String {
     let table = &runtime.table;
-    let mut columns = vec!["\"network\" VARCHAR(50) NOT NULL".to_string()];
+    let mut columns = Vec::new();
+    let mut primary_key = Vec::new();
+    if !table.cross_chain {
+        columns.push("\"network\" VARCHAR(50) NOT NULL".to_string());
+        primary_key.push("\"network\"".to_string());
+    }
 
     for column in &table.columns {
         let pg_type = column.resolved_type().to_postgres_type();
@@ -346,7 +351,6 @@ fn create_table_sql(runtime: &TableRuntime) -> String {
     columns.push(format!("\"{}\" CHAR(42) NOT NULL", injected_columns::CONTRACT_ADDRESS));
     columns.push(format!("\"{}\" NUMERIC NOT NULL", injected_columns::RINDEXER_SEQUENCE_ID));
 
-    let mut primary_key = vec!["\"network\"".to_string()];
     if table.is_insert_only() {
         columns.push(format!("\"{}\" BIGSERIAL", injected_columns::RINDEXER_ID));
         primary_key.push(format!("\"{}\"", injected_columns::RINDEXER_ID));
@@ -356,6 +360,23 @@ fn create_table_sql(runtime: &TableRuntime) -> String {
     columns.push(format!("PRIMARY KEY ({})", primary_key.join(", ")));
 
     format!("CREATE TABLE {} ({})", runtime.full_table_name, columns.join(", "))
+}
+
+/// What the reorg coordinator knows of a table with one operation of `set`, `max` and `min`.
+fn journaled_table(runtime: &TableRuntime) -> DerivedTableInfo {
+    let operation = &runtime.table.events[0].operations[0];
+    let mut keys: Vec<String> = operation.where_clause.keys().cloned().collect();
+    keys.sort();
+    let columns = operation
+        .set
+        .iter()
+        .map(|set| {
+            DerivedColumnJournal::try_new(set.column.clone(), set.action.clone(), keys.clone())
+                .unwrap()
+        })
+        .collect();
+    let table = runtime.full_table_name.clone();
+    DerivedTableInfo::try_new(table, runtime.table.cross_chain, vec![], columns).unwrap()
 }
 
 // -----------------------------------------------------------------------------
@@ -820,6 +841,19 @@ impl Harness {
         )
         .await
         .expect("the reorg must be handled");
+    }
+
+    /// The manifest columns of every row, without the injected metadata.
+    async fn rows(&self, runtime: &TableRuntime) -> Vec<String> {
+        let columns: Vec<String> =
+            runtime.table.columns.iter().map(|column| format!("\"{}\"", column.name)).collect();
+        let sql = format!(
+            "SELECT ROW({})::TEXT FROM {} ORDER BY 1",
+            columns.join(", "),
+            runtime.full_table_name
+        );
+        let rows = self.client.query(&sql, &[]).await.expect("failed to read the table");
+        rows.into_iter().map(|row| row.get(0)).collect()
     }
 
     async fn count(&self, table: &str) -> i64 {
@@ -1771,6 +1805,210 @@ events:
     assert_eq!(transfer(NETWORK, BASE_BLOCK, 0, 40).await, 20);
     assert_eq!(transfer(NETWORK, BASE_BLOCK + 50, 1, 50).await, 20, "same block, but earlier");
     assert_eq!(transfer("polygon", BASE_BLOCK + 60, 0, 60).await, 60);
+}
+
+/// The journal restores columns of any type, under keys that need escaping, and only in the
+/// rows that the reorged block wrote.
+#[tokio::test]
+async fn reorg_restores_journaled_columns_of_every_type() {
+    let harness = Harness::start("restored", "Transfer", None).await;
+    let state = harness.runtime(parse_table(
+        r#"
+name: latest_state
+columns:
+  - { name: holder, type: address }
+  - { name: label, type: string }
+  - { name: position, type: bytes32 }
+  - { name: amount, type: uint256 }
+  - { name: delta, type: int64 }
+  - { name: owner, type: address }
+  - { name: title, type: string }
+  - { name: root, type: bytes32 }
+  - { name: payload, type: bytes }
+  - { name: active, type: bool }
+  - { name: updated_at, type: timestamp }
+  - { name: tags, type: "string[]" }
+  - { name: note, type: string, nullable: true }
+  - { name: highest, type: uint256 }
+  - { name: first_seen, type: timestamp }
+events:
+  - event: Transfer
+    operations:
+      - type: upsert
+        where: { holder: $holder, label: $label, position: $position }
+        set:
+          - { column: amount, action: set, value: $amount }
+          - { column: delta, action: set, value: $delta }
+          - { column: owner, action: set, value: $owner }
+          - { column: title, action: set, value: $title }
+          - { column: root, action: set, value: $root }
+          - { column: payload, action: set, value: $payload }
+          - { column: active, action: set, value: $active }
+          - { column: updated_at, action: set, value: $updated_at }
+          - { column: tags, action: set, value: $tags }
+          - { column: note, action: set, value: $note }
+          - { column: highest, action: max, value: $highest }
+          - { column: first_seen, action: min, value: $first_seen }
+"#,
+    ));
+    harness.create_table(&state).await;
+    let tables = [state];
+
+    let text = |value: &str| DynSolValue::String(value.to_string());
+    // `n` selects one of three values for every column
+    let event = |block: u64, index: u64, holder: u8, n: usize| {
+        let uint = |values: [u64; 3]| DynSolValue::Uint(U256::from(values[n]), 256);
+        let mut params = vec![
+            ("holder", DynSolValue::Address(addr(holder))),
+            ("label", text(r#"it's \ "a", b=c"#)),
+            ("position", DynSolValue::FixedBytes(B256::repeat_byte(0x11), 32)),
+            ("amount", DynSolValue::Uint(U256::MAX - U256::from(n), 256)),
+            ("delta", DynSolValue::Int(I256::try_from(-(n as i64)).unwrap(), 64)),
+            ("owner", DynSolValue::Address(addr(n as u8))),
+            ("title", text(["first", r"it's \ kept", "reorged"][n])),
+            ("root", DynSolValue::FixedBytes(B256::repeat_byte(n as u8), 32)),
+            ("payload", DynSolValue::Bytes(vec![n as u8; 3])),
+            ("active", DynSolValue::Bool(n == 1)),
+            ("updated_at", uint([1_700_000_000, 1_700_000_100, 1_700_000_200])),
+            ("tags", DynSolValue::Array(vec![text(["a", "it's, kept", "z"][n])])),
+            ("highest", uint([20, 10, 30])),
+            ("first_seen", uint([1_600_000_100, 1_600_000_200, 1_600_000_000])),
+        ];
+        if n != 1 {
+            params.push(("note", text("null in the kept event")));
+        }
+        let params = params.into_iter().map(|(name, value)| LogParam::new(name.to_string(), value));
+        (params.collect(), NETWORK.to_string(), metadata(block, index))
+    };
+
+    let kept = [
+        event(BASE_BLOCK, 1, 0xA1, 0),
+        event(BASE_BLOCK, 2, 0xA1, 1),
+        event(BASE_BLOCK, 3, 0xB1, 0),
+    ];
+    harness.run_batch(&tables, "Transfer", &kept).await.expect("kept block");
+    assert_eq!(harness.journal_count().await, 3 * 12, "one entry per column");
+    // A value that is not in the journal, in a row that the reorg does not concern
+    let update = format!(
+        "UPDATE {} SET amount = 7 WHERE holder = '{}'",
+        tables[0].full_table_name,
+        hex(addr(0xB1))
+    );
+    harness.client.batch_execute(&update).await.expect("failed to update the row");
+    let before = harness.rows(&tables[0]).await;
+
+    let reorged = [event(BASE_BLOCK + 1, 0, 0xA1, 2)];
+    harness.run_batch(&tables, "Transfer", &reorged).await.expect("reorged block");
+    assert_ne!(harness.rows(&tables[0]).await, before);
+
+    harness.reorg(BASE_BLOCK + 1, journaled_table(&tables[0])).await;
+    assert_eq!(harness.rows(&tables[0]).await, before);
+    assert_eq!(harness.journal_count().await, 3 * 12, "the reorged entries are deleted");
+}
+
+/// A global table has no key, and a cross-chain table gets back the value of another network.
+#[tokio::test]
+async fn reorg_restores_global_and_cross_chain_tables() {
+    let harness = Harness::start("shared", "Transfer", None).await;
+    let table = |yaml: &str| {
+        harness.runtime(parse_table(&format!(
+            "{yaml}\n        set:\n          - {{ column: sender, action: set, value: $from }}\n"
+        )))
+    };
+    let global = table(
+        r#"
+name: last_sender
+global: true
+columns:
+  - { name: sender, type: address }
+events:
+  - event: Transfer
+    operations:
+      - type: upsert"#,
+    );
+    let cross_chain = table(
+        r#"
+name: last_sender_by_holder
+cross_chain: true
+columns:
+  - { name: holder, type: address }
+  - { name: sender, type: address }
+events:
+  - event: Transfer
+    operations:
+      - type: upsert
+        where: { holder: $to }"#,
+    );
+    harness.create_table(&global).await;
+    harness.create_table(&cross_chain).await;
+    let tables = [cross_chain, global];
+
+    let mut kept = transfer_events(BASE_BLOCK, &[(0x11, 0xA1, 1), (0x12, 0xA1, 1)]);
+    kept[1].1 = "base".to_string();
+    harness.run_batch(&tables, "Transfer", &kept).await.expect("kept blocks");
+    let before = [harness.rows(&tables[0]).await, harness.rows(&tables[1]).await];
+
+    let fork = BASE_BLOCK + 5;
+    let reorged = transfer_events(fork, &[(0x13, 0xA1, 1)]);
+    harness.run_batch(&tables, "Transfer", &reorged).await.expect("reorged block");
+    for (table, before) in tables.iter().zip(&before) {
+        assert_ne!(&harness.rows(table).await, before);
+        harness.reorg(fork, journaled_table(table)).await;
+        assert_eq!(&harness.rows(table).await, before);
+    }
+
+    // The other network goes on after its restored value, still before the fork point.
+    let mut next = transfer_events(BASE_BLOCK + 3, &[(0x14, 0xA1, 1)]);
+    next[0].1 = "base".to_string();
+    harness.run_batch(&tables, "Transfer", &next).await.expect("next block");
+    let row = format!("({},{})", hex(addr(0xA1)), hex(addr(0x14)));
+    assert_eq!(harness.rows(&tables[0]).await, [row]);
+}
+
+/// Journals written by older versions had no `value_text` and no position in the block.
+#[tokio::test]
+async fn reorg_restores_values_journaled_by_older_versions() {
+    let harness = Harness::start("legacy", "Transfer", None).await;
+    let latest = harness.runtime(set_only_latest_amount_table());
+    harness.create_table(&latest).await;
+    let tables = [latest];
+    let fork = BASE_BLOCK + 1;
+
+    let kept = transfer_events(BASE_BLOCK, &[(0x11, 0xA1, 20)]);
+    harness.run_batch(&tables, "Transfer", &kept).await.expect("kept block");
+    let before = harness.rows(&tables[0]).await;
+    harness
+        .client
+        .batch_execute(&format!(
+            "DROP TABLE rindexer_internal.derived_op_log;
+             CREATE TABLE rindexer_internal.derived_op_log (
+                 id BIGSERIAL PRIMARY KEY,
+                 derived_table VARCHAR(200) NOT NULL,
+                 network VARCHAR(50) NOT NULL,
+                 where_key VARCHAR(500) NOT NULL,
+                 column_name VARCHAR(100) NOT NULL,
+                 value NUMERIC NOT NULL,
+                 block_number BIGINT NOT NULL,
+                 tx_index INTEGER NOT NULL,
+                 log_index INTEGER NOT NULL
+             );
+             INSERT INTO rindexer_internal.derived_op_log
+                 (derived_table, network, where_key, column_name, value, block_number, tx_index, log_index)
+             SELECT '{table}', '{NETWORK}', 'holder=''{holder}''', 'last_amount', value, {BASE_BLOCK}, 0, 0
+             FROM UNNEST(ARRAY[10, 20]) AS value;
+             {upgrade}",
+            table = tables[0].full_table_name,
+            holder = hex(addr(0xA1)),
+            upgrade = generate_derived_op_log_table_sql(),
+        ))
+        .await
+        .expect("failed to rebuild the journal");
+
+    let reorged = transfer_events(fork, &[(0x11, 0xA1, 30)]);
+    harness.run_batch(&tables, "Transfer", &reorged).await.expect("reorged block");
+    assert_ne!(harness.rows(&tables[0]).await, before);
+    harness.reorg(fork, journaled_table(&tables[0])).await;
+    assert_eq!(harness.rows(&tables[0]).await, before);
 }
 
 /// `DATABASE_POOL_SIZE=1`: a full batch (two-operation table, a journaled `set` table,

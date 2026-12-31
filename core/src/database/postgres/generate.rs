@@ -91,6 +91,8 @@ pub fn generate_table_op_claim_table_sql() -> String {
         .to_string()
 }
 
+/// Journal of the `set`, `max` and `min` columns of custom tables, from which a reorg restores
+/// the values. Numbers go to `value` and the other types to `value_text`.
 pub fn generate_derived_op_log_table_sql() -> String {
     r#"CREATE TABLE IF NOT EXISTS rindexer_internal.derived_op_log (
         id BIGSERIAL PRIMARY KEY,
@@ -98,11 +100,15 @@ pub fn generate_derived_op_log_table_sql() -> String {
         network VARCHAR(50) NOT NULL,
         where_key VARCHAR(500) NOT NULL,
         column_name VARCHAR(100) NOT NULL,
-        value NUMERIC NOT NULL,
+        value NUMERIC,
+        value_text TEXT,
         block_number BIGINT NOT NULL,
         tx_index INTEGER NOT NULL,
         log_index INTEGER NOT NULL
     );
+    ALTER TABLE rindexer_internal.derived_op_log
+        ADD COLUMN IF NOT EXISTS value_text TEXT,
+        ALTER COLUMN value DROP NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_derived_op_log_reorg
         ON rindexer_internal.derived_op_log (derived_table, column_name, where_key, block_number);"#
         .to_string()

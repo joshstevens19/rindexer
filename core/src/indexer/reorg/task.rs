@@ -288,6 +288,22 @@ impl DerivedColumnJournal {
         }
         Ok(Self { derived_column, action, where_columns })
     }
+
+    /// SQL expression for the `where_key` of a row of the custom table `dt`.
+    #[cfg(feature = "postgres")]
+    fn row_key(&self, column_types: &HashMap<String, String>) -> anyhow::Result<String> {
+        let columns = self
+            .where_columns
+            .iter()
+            .map(|column| {
+                let pg_type = column_types
+                    .get(column)
+                    .with_context(|| format!("PG: no column {column} in the custom table"))?;
+                Ok((column.as_str(), format!("dt.{}", quote_pg_ident(column)), pg_type.as_str()))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(journal_where_key(&columns))
+    }
 }
 
 /// Metadata for a derived/custom table needed during reorg rollback.
@@ -380,6 +396,54 @@ struct ReversalSetOp {
 /// SQL reserved words (e.g. `to`, `from`).
 fn quote_pg_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Whether the journal keeps the values of a column of this type as numbers.
+#[cfg(feature = "postgres")]
+pub(crate) fn is_numeric_pg_type(pg_type: &str) -> bool {
+    let pg_type = pg_type.to_ascii_lowercase();
+    !pg_type.ends_with("[]")
+        && ["smallint", "integer", "bigint", "numeric"].iter().any(|name| pg_type.starts_with(name))
+}
+
+/// SQL expression for the `where_key` of a journal entry, `col1=val1,col2='val2'`, with
+/// quotes unless the column is a number or a boolean. The key is empty for a table with one row
+/// per network.
+///
+/// Both the writer and the reorg use it, with the name, the SQL value and the Postgres type
+/// of each column, sorted by name.
+#[cfg(feature = "postgres")]
+pub(crate) fn journal_where_key(columns: &[(&str, String, &str)]) -> String {
+    if columns.is_empty() {
+        return "''".to_string();
+    }
+    columns
+        .iter()
+        .map(|(name, value, pg_type)| {
+            if is_numeric_pg_type(pg_type) || pg_type.to_ascii_lowercase().starts_with("bool") {
+                format!("'{name}=' || {value}::TEXT")
+            } else {
+                format!("'{name}=''' || replace({value}::TEXT, '''', '''''') || ''''")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" || ',' || ")
+}
+
+/// The Postgres type of each column of a table.
+#[cfg(feature = "postgres")]
+async fn pg_column_types(
+    pg: &PgTransaction<'_>,
+    table: &str,
+) -> anyhow::Result<HashMap<String, String>> {
+    let rows = pg
+        .query(
+            "SELECT attname::TEXT, format_type(atttypid, atttypmod) FROM pg_attribute \
+             WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped",
+            &[&table],
+        )
+        .await?;
+    Ok(rows.into_iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
 /// Quote a SQL identifier for ClickHouse (backticks), escaping any embedded
@@ -1335,7 +1399,7 @@ impl ReorgTask {
     }
 
     /// Recalculate non-reversible columns (Set/Max/Min) from the operation journal.
-    /// Deletes journal entries in the reorg range, then recalculates from remaining entries.
+    /// Deletes journal entries in the reorg range.
     #[cfg(any(feature = "postgres", feature = "clickhouse"))]
     async fn recalculate_from_journal(
         &self,
@@ -1347,16 +1411,16 @@ impl ReorgTask {
                 continue;
             }
 
+            #[cfg(feature = "postgres")]
+            if let Some(pg) = pg {
+                self.restore_from_journal(pg, dt).await?;
+            }
+
+            #[cfg(feature = "clickhouse")]
             let network_filter = self.network_filter(dt.cross_chain);
 
             // Delete journal entries in the reorg range. They have a network even when
             // the table is cross-chain, and other networks were not reorged.
-            #[cfg(feature = "postgres")]
-            let pg_delete = format!(
-                "DELETE FROM rindexer_internal.derived_op_log \
-                 WHERE derived_table = '{}' AND block_number >= {} AND network = '{}'",
-                dt.full_table_name, self.fork_point, self.network,
-            );
             #[cfg(feature = "clickhouse")]
             let ch_delete = format!(
                 "ALTER TABLE rindexer_internal.derived_op_log DELETE \
@@ -1365,15 +1429,6 @@ impl ReorgTask {
                 dt.full_table_name, self.fork_point, self.network,
             );
 
-            #[cfg(feature = "postgres")]
-            if let Some(pg) = pg {
-                pg.batch_execute(&pg_delete).await.with_context(|| {
-                    format!(
-                        "PG: failed to delete journal entries for reorg range in {}",
-                        dt.full_table_name
-                    )
-                })?;
-            }
             #[cfg(feature = "clickhouse")]
             if let Some(ch) = ch {
                 ch.execute(&ch_delete).await.with_context(|| {
@@ -1385,71 +1440,8 @@ impl ReorgTask {
             }
 
             // Recalculate each non-reversible column from remaining journal entries
+            #[cfg(feature = "clickhouse")]
             for jc in &dt.journal_columns {
-                #[cfg(feature = "postgres")]
-                let network_join = if dt.cross_chain {
-                    String::new()
-                } else {
-                    format!(" AND dt.network = '{}'", self.network)
-                };
-
-                // --- Postgres recalculation ---
-                #[cfg(feature = "postgres")]
-                if let Some(pg) = pg {
-                    let update_sql = if matches!(jc.action, SetAction::Set) {
-                        format!(
-                            "UPDATE {} AS dt SET {} = sub.value \
-                             FROM ( \
-                                 SELECT DISTINCT ON (where_key) where_key, value \
-                                 FROM rindexer_internal.derived_op_log \
-                                 WHERE derived_table = '{}' AND column_name = '{}'{} \
-                                 ORDER BY where_key, block_number DESC, tx_index DESC, log_index DESC \
-                             ) sub \
-                             WHERE {} {}",
-                            dt.full_table_name, jc.derived_column,
-                            dt.full_table_name, jc.derived_column, network_filter,
-                            Self::journal_where_key_join(&jc.where_columns, "dt", "sub"),
-                            network_join,
-                        )
-                    } else {
-                        let agg_fn = match jc.action {
-                            SetAction::Max => "MAX(value)",
-                            SetAction::Min => "MIN(value)",
-                            _ => continue,
-                        };
-                        format!(
-                            "UPDATE {} AS dt SET {} = sub.recalc \
-                             FROM ( \
-                                 SELECT where_key, {}::NUMERIC AS recalc \
-                                 FROM rindexer_internal.derived_op_log \
-                                 WHERE derived_table = '{}' AND column_name = '{}'{} \
-                                 GROUP BY where_key \
-                             ) sub \
-                             WHERE {} {}",
-                            dt.full_table_name,
-                            jc.derived_column,
-                            agg_fn,
-                            dt.full_table_name,
-                            jc.derived_column,
-                            network_filter,
-                            Self::journal_where_key_join(&jc.where_columns, "dt", "sub"),
-                            network_join,
-                        )
-                    };
-
-                    pg.batch_execute(&update_sql).await.with_context(|| {
-                        format!(
-                            "PG: failed to recalculate journal column {} in {}",
-                            jc.derived_column, dt.full_table_name
-                        )
-                    })?;
-                    tracing::info!(
-                        table = %dt.full_table_name,
-                        column = %jc.derived_column,
-                        "PG: recalculated non-reversible column from journal"
-                    );
-                }
-
                 // --- ClickHouse recalculation ---
                 #[cfg(feature = "clickhouse")]
                 if let Some(ch) = ch {
@@ -1506,6 +1498,113 @@ impl ReorgTask {
         Ok(())
     }
 
+    /// Give the columns that still hold the value of a reorged block their value from before
+    /// the fork point, then delete the journal entries of the reorged blocks.
+    ///
+    /// A row without an entry before the fork point is not changed.
+    #[cfg(feature = "postgres")]
+    async fn restore_from_journal(
+        &self,
+        pg: &PgTransaction<'_>,
+        dt: &DerivedTableInfo,
+    ) -> anyhow::Result<()> {
+        let table = &dt.full_table_name;
+        let column_types = pg_column_types(pg, table).await?;
+
+        // Block numbers of different networks are not related, even in a cross-chain table.
+        let network = format!("network = '{}'", self.network);
+        let reorged = format!("{network} AND block_number >= {}", self.fork_point);
+        let (kept, network_join) = if dt.cross_chain {
+            (format!("NOT ({reorged})"), String::new())
+        } else {
+            (
+                format!("{network} AND block_number < {}", self.fork_point),
+                format!(" AND dt.{network}"),
+            )
+        };
+
+        for jc in &dt.journal_columns {
+            let pg_type = column_types
+                .get(&jc.derived_column)
+                .with_context(|| format!("PG: no column {} in {table}", jc.derived_column))?;
+            // `value IS NULL` skips the addresses that older versions journaled as numbers.
+            let (value, only_text) = if is_numeric_pg_type(pg_type) {
+                ("journal.value".to_string(), "")
+            } else {
+                (format!("journal.value_text::{pg_type}"), " AND journal.value IS NULL")
+            };
+            let order = match jc.action {
+                // `id` orders the events that older versions journaled without their position
+                SetAction::Set => {
+                    "block_number DESC, tx_index DESC, log_index DESC, id DESC".to_string()
+                }
+                SetAction::Max => format!("{value} DESC NULLS LAST"),
+                SetAction::Min => format!("{value} ASC NULLS LAST"),
+                _ => continue,
+            };
+            let entries = format!(
+                "FROM rindexer_internal.derived_op_log AS journal \
+                 WHERE derived_table = '{table}' AND column_name = '{}'{only_text}",
+                jc.derived_column
+            );
+            let restored = pg
+                .query(
+                    &format!(
+                        "SELECT reorged.where_key, reorged.old_value, kept.new_value FROM ( \
+                             SELECT DISTINCT ON (where_key) where_key, {value}::TEXT AS old_value \
+                             {entries} AND {reorged} ORDER BY where_key, {order} \
+                         ) AS reorged CROSS JOIN LATERAL ( \
+                             SELECT {value}::TEXT AS new_value {entries} AND {kept} \
+                             AND journal.where_key = reorged.where_key ORDER BY {order} LIMIT 1 \
+                         ) AS kept"
+                    ),
+                    &[],
+                )
+                .await
+                .with_context(|| {
+                    format!("PG: failed to read the journal of {} in {table}", jc.derived_column)
+                })?;
+
+            // With arrays, the planner knows how many keys there are and hashes them.
+            let keys: Vec<String> = restored.iter().map(|row| row.get(0)).collect();
+            let old_values: Vec<Option<String>> = restored.iter().map(|row| row.get(1)).collect();
+            let new_values: Vec<Option<String>> = restored.iter().map(|row| row.get(2)).collect();
+            let rows = pg
+                .execute(
+                    &format!(
+                        "UPDATE {table} AS dt SET {column} = restored.new_value::{pg_type} \
+                         FROM UNNEST($1::TEXT[], $2::TEXT[], $3::TEXT[]) \
+                             AS restored (where_key, old_value, new_value) \
+                         WHERE restored.where_key = {where_key}{network_join} \
+                         AND dt.{column} IS NOT DISTINCT FROM restored.old_value::{pg_type}",
+                        column = quote_pg_ident(&jc.derived_column),
+                        where_key = jc.row_key(&column_types)?,
+                    ),
+                    &[&keys, &old_values, &new_values],
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "PG: failed to recalculate journal column {} in {table}",
+                        jc.derived_column
+                    )
+                })?;
+            tracing::info!(
+                table = %table,
+                column = %jc.derived_column,
+                rows,
+                "PG: recalculated non-reversible column from journal"
+            );
+        }
+
+        pg.batch_execute(&format!(
+            "DELETE FROM rindexer_internal.derived_op_log \
+             WHERE derived_table = '{table}' AND {reorged}"
+        ))
+        .await
+        .with_context(|| format!("PG: failed to delete journal entries for reorg range in {table}"))
+    }
+
     /// SQL that selects the block number and transaction of the events that the rollback is
     /// about to delete.
     #[cfg(any(feature = "postgres", feature = "clickhouse"))]
@@ -1546,37 +1645,31 @@ impl ReorgTask {
                 continue;
             }
             // Callers can register tables that rindexer did not create
-            let has_columns: bool = pg
-                .query_one(
-                    "SELECT COUNT(*) = 3 FROM pg_attribute \
-                     WHERE attrelid = to_regclass($1) AND attname IN \
-                     ('rindexer_block_number', 'rindexer_tx_hash', 'rindexer_sequence_id')",
-                    &[&dt.full_table_name],
-                )
-                .await?
-                .get(0);
+            let column_types = pg_column_types(pg, &dt.full_table_name).await?;
+            let has_columns = ["rindexer_block_number", "rindexer_tx_hash", "rindexer_sequence_id"]
+                .iter()
+                .all(|column| column_types.contains_key(*column));
             if !has_columns {
                 continue;
             }
 
             let network_filter = self.network_filter(dt.cross_chain);
-            let restored: String = dt
+            let restored = dt
                 .journal_columns
                 .iter()
                 .map(|jc| {
-                    format!(
-                        ", (SELECT MAX({sequence_id}) \
-                            FROM rindexer_internal.derived_op_log AS journal \
-                            WHERE derived_table = '{}' AND column_name = '{}' AND {} \
+                    Ok(format!(
+                        ", (SELECT MAX({sequence_id}) FROM rindexer_internal.derived_op_log \
+                            WHERE derived_table = '{}' AND column_name = '{}' AND where_key = {} \
                             AND NOT (network = '{}' AND block_number >= {}){network_filter})",
                         dt.full_table_name,
                         jc.derived_column,
-                        Self::journal_where_key_join(&jc.where_columns, "dt", "journal"),
+                        jc.row_key(&column_types)?,
                         self.network,
                         self.fork_point,
-                    )
+                    ))
                 })
-                .collect();
+                .collect::<anyhow::Result<String>>()?;
             let reorged_rows = if dt.cross_chain {
                 // These tables have no `network` column
                 format!(
@@ -1644,30 +1737,6 @@ impl ReorgTask {
             }
         }
         Ok(())
-    }
-
-    /// Build a WHERE clause joining derived table rows to journal where_key.
-    /// The journal stores where_key as "col1=val1,col2=val2", so we match using
-    /// string concatenation on the derived table side.
-    #[cfg(feature = "postgres")]
-    fn journal_where_key_join(where_columns: &[String], dt_alias: &str, sub_alias: &str) -> String {
-        if where_columns.is_empty() {
-            return format!("{}.network = {}.where_key", dt_alias, sub_alias);
-        }
-
-        let concat_parts: Vec<String> = where_columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                if i == 0 {
-                    format!("'{}=' || {}.{}::TEXT", col, dt_alias, col)
-                } else {
-                    format!("',{}=' || {}.{}::TEXT", col, dt_alias, col)
-                }
-            })
-            .collect();
-
-        format!("{}.where_key = {}", sub_alias, concat_parts.join(" || "))
     }
 
     /// Build a ClickHouse expression that reconstructs the where_key string

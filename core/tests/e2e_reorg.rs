@@ -413,7 +413,8 @@ impl TestEnv {
                  network VARCHAR(50) NOT NULL,
                  where_key VARCHAR(500) NOT NULL,
                  column_name VARCHAR(100) NOT NULL,
-                 value NUMERIC NOT NULL,
+                 value NUMERIC,
+                 value_text TEXT,
                  block_number BIGINT NOT NULL,
                  tx_index INTEGER NOT NULL,
                  log_index INTEGER NOT NULL
@@ -3126,7 +3127,7 @@ async fn test_reorg_journal_max_recalculation() {
     .unwrap();
 
     // Journal entries: block1=100, block2=500, block3=300
-    let where_key = format!("trader={}", trader);
+    let where_key = format!("trader='{}'", trader);
     for (block, value) in [(block1, 100i64), (block2, 500), (block3, 300)] {
         pg.execute(
             "INSERT INTO rindexer_internal.derived_op_log \
@@ -3232,7 +3233,7 @@ async fn test_reorg_journal_max_recalculation_cross_chain() {
     .await
     .unwrap();
 
-    let where_key = format!("trader={}", trader);
+    let where_key = format!("trader='{}'", trader);
     for (journal_network, block, value) in
         [(network, block1, 100i64), (network, block2, 500), ("other_network", block2, 300)]
     {
@@ -3339,7 +3340,7 @@ async fn test_reorg_journal_set_recalculation() {
     .unwrap();
 
     // Journal: block1 set price=100, block2 set price=200, block3 set price=999
-    let where_key = format!("token={}", token);
+    let where_key = format!("token='{}'", token);
     for (block, value, tx_idx) in [(block1, 100i64, 0i32), (block2, 200, 0), (block3, 999, 0)] {
         pg.execute(
             "INSERT INTO rindexer_internal.derived_op_log \
@@ -3541,7 +3542,7 @@ async fn test_reorg_journal_min_recalculation() {
     .unwrap();
 
     // Journal: block1=500, block2=5, block3=200
-    let where_key = format!("tracker={}", tracker);
+    let where_key = format!("tracker='{}'", tracker);
     for (block, value) in [(block1, 500i64), (block2, 5), (block3, 200)] {
         pg.execute(
             "INSERT INTO rindexer_internal.derived_op_log \
@@ -3656,7 +3657,7 @@ async fn test_reorg_mixed_reversible_and_journal() {
     .unwrap();
 
     // Journal for max_trade (non-reversible)
-    let where_key = format!("user_addr={}", user);
+    let where_key = format!("user_addr='{}'", user);
     for (block, value) in [(block1, 100i64), (block2, 500), (block3, 200)] {
         pg.execute(
             "INSERT INTO rindexer_internal.derived_op_log \
@@ -4588,7 +4589,7 @@ async fn test_reorg_two_events_same_table_journal() {
     .unwrap();
 
     // Journal for max_trade (from Ping events): all 3 blocks
-    let where_key = format!("trader={}", trader);
+    let where_key = format!("trader='{}'", trader);
     for (block, value) in [(block1, 100i64), (block2, 800), (block3, 50)] {
         pg.execute(
             "INSERT INTO rindexer_internal.derived_op_log \
