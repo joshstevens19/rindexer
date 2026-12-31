@@ -1523,14 +1523,23 @@ impl ReorgTask {
             .join(" UNION ALL ")
     }
 
-    /// Move the rows last written by the reorged events back before the fork point. This must
-    /// run before the rollback deletes these events.
+    /// Give the rows last written by the reorged events the sequence id of the journal entry that
+    /// `recalculate_from_journal` restores, or one just before the fork point without such an
+    /// entry. This must run before the rollback deletes these events.
     ///
     /// A `set` only replaces a value when its `rindexer_sequence_id` is higher than the one
     /// of the row, and the new chain can emit its event at the same position in the block
-    /// or earlier.
+    /// or earlier. In a cross-chain table, the restored value can come from another network, at
+    /// a block after the fork point.
     #[cfg(feature = "postgres")]
     async fn rewind_sequence_ids(&self, pg: &PgTransaction<'_>) -> anyhow::Result<()> {
+        // `compute_sequence_id` in SQL
+        let sequence_id = format!(
+            "block_number * {}::NUMERIC + tx_index * {}::NUMERIC + log_index",
+            compute_sequence_id(1, 0, 0),
+            compute_sequence_id(0, 1, 0),
+        );
+
         for dt in &self.derived_tables {
             // The rows of the other tables are deleted
             if dt.rollback_ops.is_empty() && dt.journal_columns.is_empty() {
@@ -1550,12 +1559,40 @@ impl ReorgTask {
                 continue;
             }
 
+            let network_filter = self.network_filter(dt.cross_chain);
+            let restored: String = dt
+                .journal_columns
+                .iter()
+                .map(|jc| {
+                    format!(
+                        ", (SELECT MAX({sequence_id}) \
+                            FROM rindexer_internal.derived_op_log AS journal \
+                            WHERE derived_table = '{}' AND column_name = '{}' AND {} \
+                            AND NOT (network = '{}' AND block_number >= {}){network_filter})",
+                        dt.full_table_name,
+                        jc.derived_column,
+                        Self::journal_where_key_join(&jc.where_columns, "dt", "journal"),
+                        self.network,
+                        self.fork_point,
+                    )
+                })
+                .collect();
+            let reorged_rows = if dt.cross_chain {
+                // These tables have no `network` column
+                format!(
+                    "(rindexer_block_number, rindexer_tx_hash) IN ({})",
+                    self.reorged_events_sql()
+                )
+            } else {
+                format!("rindexer_block_number >= {}{network_filter}", self.fork_point)
+            };
+
             pg.batch_execute(&format!(
-                "UPDATE {} SET rindexer_sequence_id = {} \
-                 WHERE (rindexer_block_number, rindexer_tx_hash) IN ({})",
+                "UPDATE {} AS dt \
+                 SET rindexer_sequence_id = COALESCE(GREATEST(NULL::NUMERIC{restored}), {}) \
+                 WHERE {reorged_rows}",
                 dt.full_table_name,
                 compute_sequence_id(self.fork_point, 0, 0).saturating_sub(1),
-                self.reorged_events_sql(),
             ))
             .await
             .with_context(|| {

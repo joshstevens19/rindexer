@@ -787,7 +787,8 @@ impl Harness {
         drop(tx);
     }
 
-    /// Rolls `block` back like the reorg coordinator, with `table` as the only custom table.
+    /// Rolls `block` and the next ones back like the reorg coordinator, with `table` as the only
+    /// custom table.
     async fn reorg(&self, block: u64, table: DerivedTableInfo) {
         self.client
             .batch_execute(&generate_reorg_block_hashes_table_sql())
@@ -805,7 +806,7 @@ impl Harness {
         let task = ReorgTask {
             network: NETWORK.to_string(),
             fork_point: block,
-            detection_point: block,
+            detection_point: block + 100,
             event_tables: vec![raw_events],
             canonical_blocks: vec![],
             derived_tables: vec![table],
@@ -1695,7 +1696,7 @@ async fn set_only_table_takes_the_value_of_the_new_block_after_a_reorg() {
     )
     .unwrap();
     let derived = DerivedTableInfo::try_new(table.clone(), false, vec![], vec![journal]).unwrap();
-    harness.reorg(BASE_BLOCK, derived).await;
+    harness.reorg(BASE_BLOCK, derived.clone()).await;
 
     let new = [transfer(BASE_BLOCK, 2, 20)];
     harness.run_batch(&tables, "Transfer", &new).await.expect("new block");
@@ -1705,6 +1706,71 @@ async fn set_only_table_takes_the_value_of_the_new_block_after_a_reorg() {
     let stale = [transfer(BASE_BLOCK - 1, 9, 99)];
     harness.run_batch(&tables, "Transfer", &stale).await.expect("stale batch");
     assert_eq!(harness.holder_values(&table, "last_amount").await.get(&holder), Some(&20));
+
+    // Two reorgs, the second one deeper, before an event writes the row again.
+    harness.reorg(BASE_BLOCK, derived.clone()).await;
+    harness.reorg(BASE_BLOCK - 2, derived).await;
+    let new = [transfer(BASE_BLOCK - 2, 0, 30)];
+    harness.run_batch(&tables, "Transfer", &new).await.expect("new block");
+    assert_eq!(harness.holder_values(&table, "last_amount").await.get(&holder), Some(&30));
+}
+
+/// In a cross-chain table, the value that a reorg restores can come from another network, at a
+/// block after the fork point. An event before that one must still not replace it.
+#[tokio::test]
+async fn cross_chain_table_keeps_the_restored_value_of_another_network() {
+    let harness = Harness::start("supply", "Transfer", None).await;
+    let last = harness.runtime(parse_table(
+        r#"
+name: last_transfer
+cross_chain: true
+global: true
+columns:
+  - { name: last_value, type: uint256 }
+events:
+  - event: Transfer
+    operations:
+      - type: upsert
+        set:
+          - { column: last_value, action: set, value: $value }
+"#,
+    ));
+    let sql =
+        generate_tables_sql(std::slice::from_ref(&last.table), "supply", &harness.schema, &[]);
+    harness.client.batch_execute(&sql).await.expect("the table must be created");
+    let journal = DerivedColumnJournal::try_new(
+        "last_value".to_string(),
+        SetAction::Set,
+        vec![injected_columns::RINDEXER_ID.to_string()],
+    )
+    .unwrap();
+    let derived =
+        DerivedTableInfo::try_new(last.full_table_name.clone(), true, vec![], vec![journal])
+            .unwrap();
+    let tables = [last];
+
+    // Writes one transfer and returns the value of the row afterwards.
+    let transfer = |network: &str, block, index, amount| {
+        let mut event = transfer_events(block, &[(0x11, 0xAA, amount)]).remove(0);
+        event.1 = network.to_string();
+        event.2 = metadata(block, index);
+        let (harness, tables) = (&harness, &tables);
+        async move {
+            harness.run_batch(tables, "Transfer", &[event]).await.expect("the batch must commit");
+            let sql = format!("SELECT last_value::BIGINT FROM {}", tables[0].full_table_name);
+            let row = harness.client.query_one(&sql, &[]).await.expect("one row for all networks");
+            row.get::<_, i64>(0)
+        }
+    };
+
+    transfer("polygon", BASE_BLOCK + 50, 1, 10).await;
+    assert_eq!(transfer("polygon", BASE_BLOCK + 50, 2, 20).await, 20);
+    assert_eq!(transfer(NETWORK, BASE_BLOCK + 90, 0, 30).await, 30);
+    harness.reorg(BASE_BLOCK, derived).await;
+
+    assert_eq!(transfer(NETWORK, BASE_BLOCK, 0, 40).await, 20);
+    assert_eq!(transfer(NETWORK, BASE_BLOCK + 50, 1, 50).await, 20, "same block, but earlier");
+    assert_eq!(transfer("polygon", BASE_BLOCK + 60, 0, 60).await, 60);
 }
 
 /// `DATABASE_POOL_SIZE=1`: a full batch (two-operation table, a journaled `set` table,
