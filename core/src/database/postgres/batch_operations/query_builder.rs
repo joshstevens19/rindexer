@@ -204,7 +204,8 @@ pub fn build_delete_body(formatted_table_name: &str) -> String {
 /// * `conflict_columns` - Columns for ON CONFLICT detection (primary key). The
 ///   INSERT's SELECT is ordered by them so concurrent upserts lock rows in one order.
 /// * `update_clauses` - SET clauses for the update
-/// * `sequence_col` - Optional sequence column for ordering (adds WHERE EXCLUDED.seq > table.seq)
+/// * `sequence_col` - Optional sequence column for ordering (adds WHERE EXCLUDED.seq >= table.seq).
+///   The sequences are equal when several operations of one event write the same row.
 /// * `custom_where` - Optional custom WHERE condition (e.g., for @table references)
 /// * `insert_exprs` - Per-column SQL expression overrides for the INSERT branch's
 ///   SELECT list (e.g., `(0 - tp."balance")` so a `subtract` that creates the row
@@ -267,7 +268,7 @@ pub fn build_upsert_body(
             if let Some(seq_col) = sequence_col {
                 let seq_col_name = quote_identifier(seq_col);
                 where_conditions.push(format!(
-                    "EXCLUDED.{} > COALESCE({}.{}, 0)",
+                    "EXCLUDED.{} >= COALESCE({}.{}, 0)",
                     seq_col_name, formatted_table_name, seq_col_name
                 ));
             }
@@ -452,7 +453,7 @@ pub fn build_upsert_set_clause_latest_by_sequence(
     let sequence_name = quote_identifier(sequence_col);
 
     format!(
-        "{} = CASE WHEN EXCLUDED.{} > COALESCE({}.{}, 0) THEN EXCLUDED.{} ELSE {}.{} END",
+        "{} = CASE WHEN EXCLUDED.{} >= COALESCE({}.{}, 0) THEN EXCLUDED.{} ELSE {}.{} END",
         column_name,
         sequence_name,
         formatted_table_name,
@@ -484,12 +485,15 @@ pub fn build_where_condition(column: &ColumnInfo) -> String {
 }
 
 /// Builds the sequence comparison condition.
+///
+/// The sequences are equal when several operations of one event write the same row.
 pub fn build_sequence_condition(seq_col: &str, op_type: BatchOperationType) -> Option<String> {
     let seq_col_name = quote_identifier(seq_col);
 
     match op_type {
-        BatchOperationType::Update => Some(format!("tp.{} > am.{}", seq_col_name, seq_col_name)),
-        BatchOperationType::Delete => Some(format!("tp.{} >= am.{}", seq_col_name, seq_col_name)),
+        BatchOperationType::Update | BatchOperationType::Delete => {
+            Some(format!("tp.{} >= am.{}", seq_col_name, seq_col_name))
+        }
         BatchOperationType::Upsert | BatchOperationType::Insert => None,
     }
 }
@@ -642,7 +646,7 @@ mod tests {
         );
 
         assert!(body.contains("SELECT tp.holder, tp.name, tp.seq"), "{body}");
-        assert!(body.contains("WHERE EXCLUDED.seq > COALESCE(t.seq, 0)"), "{body}");
+        assert!(body.contains("WHERE EXCLUDED.seq >= COALESCE(t.seq, 0)"), "{body}");
     }
 
     #[test]

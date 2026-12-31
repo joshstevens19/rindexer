@@ -307,7 +307,7 @@ macro_rules! create_batch_postgres_operation {
                         // columns: a row created by add/subtract must start from 0,
                         // not the raw delta (a first-touch subtract must go negative).
                         let mut insert_exprs: Vec<(&str, String)> = Vec::new();
-                        // The sequence guard (EXCLUDED.seq > table.seq) would silently
+                        // The sequence guard (EXCLUDED.seq >= table.seq) would silently
                         // drop arithmetic deltas from lower-sequence events, so it is
                         // disabled when arithmetic columns exist; set columns then keep
                         // the latest value via a per-column CASE on the sequence.
