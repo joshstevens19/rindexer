@@ -980,8 +980,8 @@ async fn trigger_event(
         // the empty-range / tail bump (monotonic guard makes it a no-op otherwise).
         // The race window still exists for: ClickHouse/CSV(-alongside-PG) and
         // streams/chat configs (deliberately kept legacy — see atomic_pg_cursor
-        // in no_code.rs), custom Rust handlers, the trace path (its outer
-        // advance ignores the callback result), and factory discovery events
+        // in no_code.rs), custom Rust handlers, the trace path (its cursor
+        // only moves after the callback), and factory discovery events
         // (child-address bookkeeping commits after the callback).
         update_progress_and_last_synced_task(config, to_block, indexing_event_processed).await;
     } else {

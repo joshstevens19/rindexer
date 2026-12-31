@@ -1657,10 +1657,10 @@ pub async fn process_trace_events(
             constants: Arc::new(manifest.constants.clone()),
             multicall_addresses,
             is_factory_event: false,
-            // Trace/native-transfer streams keep legacy cursor semantics: their
-            // OUTER cursor advance is unconditional (evm_trace_update_progress…
-            // ignores the callback result), so the atomic path buys nothing and
-            // must not engage.
+            // Trace/native-transfer streams keep legacy cursor semantics: only
+            // the OUTER advance (evm_trace_update_progress…) moves their cursor,
+            // once the callback has succeeded, so the atomic path must not
+            // engage.
             atomic_safe_concurrency: false,
         });
 
