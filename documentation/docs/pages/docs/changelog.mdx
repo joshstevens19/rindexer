@@ -5,6 +5,7 @@
 
 ### Bug fixes
 -------------------------------------------------
+- fix: in Postgres custom tables, an operation is no longer skipped when an earlier operation of the same event or cron run wrote the same row. Before, an `update` did nothing on this row, and neither did the `set` columns of an `upsert`, so for example two `upsert` operations with different `if:` conditions could not write different columns of a row
 
 ### Features
 -------------------------------------------------

@@ -1607,6 +1607,61 @@ async fn set_only_table_keeps_sequence_guard_in_tx() {
     assert_eq!(harness.cursor_block().await, Some((BASE_BLOCK + 100) as i64));
 }
 
+/// Several operations of one event can write the same row, for example with different `if:`
+/// conditions. The row then already has the sequence of the event when the next one runs.
+#[tokio::test]
+async fn every_operation_of_an_event_writes_the_row() {
+    let harness = Harness::start("levels", "Transfer", None).await;
+    let levels = harness.runtime(parse_table(
+        r#"
+name: levels
+columns:
+  - { name: holder, type: address }
+  - { name: transfers, type: uint64, default: "0" }
+  - { name: large_transfers, type: uint64, default: "0" }
+  - { name: last_large, type: uint64, nullable: true }
+  - { name: last_amount, type: uint64, nullable: true }
+  - { name: last_update, type: uint64, nullable: true }
+events:
+  - event: Transfer
+    operations:
+      - type: upsert
+        where: { holder: $to }
+        set:
+          - { column: transfers, action: increment }
+      - type: upsert
+        where: { holder: $to }
+        if: "$value > 100"
+        set:
+          - { column: large_transfers, action: increment }
+          - { column: last_large, action: set, value: $value }
+      - type: upsert
+        where: { holder: $to }
+        set:
+          - { column: last_amount, action: set, value: $value }
+      - type: update
+        where: { holder: $to }
+        set:
+          - { column: last_update, action: set, value: $value }
+"#,
+    ));
+    harness.create_table(&levels).await;
+    let tables = [levels];
+
+    let large = transfer_events(BASE_BLOCK, &[(0x11, 0xAA, 500)]);
+    let small = transfer_events(BASE_BLOCK + 1, &[(0x11, 0xAA, 7)]);
+    let older = transfer_events(BASE_BLOCK - 1, &[(0x11, 0xAA, 900)]);
+    for (events, expected) in [
+        (&large, "1,1,500,500,500"),
+        (&small, "2,1,500,7,7"),
+        (&small, "2,1,500,7,7"), // a retry
+        (&older, "3,2,500,7,7"), // an older event does not replace the `set` columns
+    ] {
+        harness.run_batch(&tables, "Transfer", events).await.expect("the batch must commit");
+        assert_eq!(harness.rows(&tables[0]).await, [format!("({},{expected})", hex(addr(0xAA)))]);
+    }
+}
+
 /// `global: true` with `cross_chain: true`, like `global_supply` in the docs: no column of the
 /// manifest identifies the row.
 #[tokio::test]

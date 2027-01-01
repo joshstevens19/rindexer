@@ -497,9 +497,9 @@ mod tests {
     use crate::database::batch_operations::BatchOperationSqlType;
 
     // The four MASTER_* constants are the SQL master's `execute_batch` produced at
-    // dd22e676 for the fixtures below (captured before the refactor). The only
-    // intended difference after the refactor is the deterministic conflict-key
-    // ORDER BY on upserts, applied through `with_order_by`.
+    // dd22e676 for the fixtures below (captured before the refactor). The intended
+    // differences after the refactor are the deterministic conflict-key ORDER BY on
+    // upserts, applied through `with_order_by`, and `>=` instead of `>` on the sequence.
     const MASTER_UPSERT_ARITHMETIC: &str = r#"
         WITH raw_data (network, holder, balance, last_block, rindexer_sequence_id) AS (
             VALUES
@@ -513,7 +513,7 @@ INSERT INTO "test"."balances" (network, holder, balance, last_block, rindexer_se
 SELECT tp.network, tp.holder, (0 - tp.balance), tp.last_block, tp.rindexer_sequence_id
 FROM to_process tp
 ON CONFLICT (network, holder)
-DO UPDATE SET last_block = CASE WHEN EXCLUDED.rindexer_sequence_id > COALESCE("test"."balances".rindexer_sequence_id, 0) THEN EXCLUDED.last_block ELSE "test"."balances".last_block END, rindexer_sequence_id = GREATEST(COALESCE("test"."balances".rindexer_sequence_id, EXCLUDED.rindexer_sequence_id), EXCLUDED.rindexer_sequence_id), balance = COALESCE("test"."balances".balance, 0) + EXCLUDED.balance - 0
+DO UPDATE SET last_block = CASE WHEN EXCLUDED.rindexer_sequence_id >= COALESCE("test"."balances".rindexer_sequence_id, 0) THEN EXCLUDED.last_block ELSE "test"."balances".last_block END, rindexer_sequence_id = GREATEST(COALESCE("test"."balances".rindexer_sequence_id, EXCLUDED.rindexer_sequence_id), EXCLUDED.rindexer_sequence_id), balance = COALESCE("test"."balances".balance, 0) + EXCLUDED.balance - 0
 WHERE (0 - EXCLUDED."balance") <= "test"."balances"."balance""#;
 
     const MASTER_UPSERT_SET_ONLY: &str = r#"
@@ -530,7 +530,7 @@ SELECT tp.network, tp.holder, tp.name, tp.rindexer_sequence_id
 FROM to_process tp
 ON CONFLICT (network, holder)
 DO UPDATE SET name = EXCLUDED.name, rindexer_sequence_id = EXCLUDED.rindexer_sequence_id
-WHERE EXCLUDED.rindexer_sequence_id > COALESCE("test"."balances".rindexer_sequence_id, 0)"#;
+WHERE EXCLUDED.rindexer_sequence_id >= COALESCE("test"."balances".rindexer_sequence_id, 0)"#;
 
     const MASTER_UPDATE: &str = r#"
         WITH raw_data (holder, balance, rindexer_sequence_id) AS (
@@ -545,7 +545,7 @@ UPDATE "test"."balances" am
 SET balance = tp.balance, rindexer_sequence_id = tp.rindexer_sequence_id
 FROM to_process tp
 WHERE am.holder = tp.holder
-  AND tp.rindexer_sequence_id > am.rindexer_sequence_id"#;
+  AND tp.rindexer_sequence_id >= am.rindexer_sequence_id"#;
 
     const MASTER_DELETE: &str = r#"
         WITH raw_data (holder, balance, rindexer_sequence_id) AS (
@@ -746,7 +746,7 @@ WHERE am.holder = tp.holder
         assert_eq!(sql, MASTER_UPDATE);
         assert!(
             sql.ends_with(
-                "WHERE am.holder = tp.holder\n  AND tp.rindexer_sequence_id > am.rindexer_sequence_id"
+                "WHERE am.holder = tp.holder\n  AND tp.rindexer_sequence_id >= am.rindexer_sequence_id"
             ),
             "{sql}"
         );
