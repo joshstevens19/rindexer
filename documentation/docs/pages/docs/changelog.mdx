@@ -11,6 +11,7 @@
 - fix: a reorg now takes back what the removed blocks added to Postgres custom tables whose key is a `bytes32` event param, such as a pool id or an order hash. Before, the rollback looked for the bytes of the raw event, but these columns store the hex text, so it found no row and kept the amounts, without an error. `if:` conditions on a `bytes32` param had the same problem. Amounts that are already wrong stay wrong until the table is indexed again
 
 - fix: `10^18` without spaces now works in expressions the same as `10 ^ 18`. Before, `value >= 10^18` in a chat `filter_expression` failed to parse and dropped every event, and in a custom table such an `if:` or `$amount / 10^18` stopped rindexer at startup. Chat filters written this way now start sending
+- fix: in Postgres custom tables, an `update` operation now applies its `add`, `subtract`, `max`, `min`, `increment` and `decrement` columns for every event, as an `upsert` does. Before, it skipped an event when a later one had already written the row, for example a debit followed by a credit of the same account in one batch, so balances were wrong. Rows already stored are not repaired, so re-index the tables that use such an operation
 
 ### Features
 -------------------------------------------------

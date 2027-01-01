@@ -4,11 +4,12 @@ use tokio_postgres::types::ToSql;
 
 use super::query_builder::{
     build_arithmetic_insert_expr, build_cte_header, build_delete_body, build_sequence_condition,
-    build_set_clause, build_to_process_cte, build_to_process_cte_aggregated, build_update_body,
-    build_upsert_body, build_upsert_set_clause, build_upsert_set_clause_arithmetic,
-    build_upsert_set_clause_latest_by_sequence, build_where_clause, build_where_condition,
-    format_table_name, rewrite_custom_where_for_arithmetic, ColumnAggregate, ColumnInfo,
-    SetClauseType, UpsertClauseType,
+    build_set_clause, build_set_clause_latest_by_sequence, build_to_process_cte,
+    build_to_process_cte_aggregated, build_update_body, build_upsert_body, build_upsert_set_clause,
+    build_upsert_set_clause_arithmetic, build_upsert_set_clause_latest_by_sequence,
+    build_where_clause, build_where_condition, format_table_name,
+    rewrite_custom_where_for_arithmetic, ColumnAggregate, ColumnInfo, SetClauseType,
+    UpsertClauseType,
 };
 use crate::database::batch_operations::{
     BatchOperationAction, BatchOperationColumnBehavior, BatchOperationType, DynamicColumnDefinition,
@@ -294,7 +295,12 @@ pub fn build_batch_statement(
                 let column_def = columns.iter().find(|c| c.name == *col_name).unwrap();
                 let col_info =
                     ColumnInfo { name: col_name, table_column: column_def.table_column.as_deref() };
-                all_set_clauses.push(build_set_clause(&col_info, SetClauseType::Set));
+                all_set_clauses.push(match sequence_col {
+                    Some(seq_col) if has_arithmetic => {
+                        build_set_clause_latest_by_sequence(&col_info, seq_col)
+                    }
+                    _ => build_set_clause(&col_info, SetClauseType::Set),
+                });
             }
 
             for col_name in &add_columns {
@@ -478,7 +484,9 @@ pub fn build_batch_statement(
         }
     }
 
-    if let Some(seq_col) = sequence_col {
+    // The value of an older event still counts in the arithmetic columns of an update
+    let is_arithmetic_update = has_arithmetic && matches!(op_type, BatchOperationType::Update);
+    if let Some(seq_col) = sequence_col.filter(|_| !is_arithmetic_update) {
         if let Some(condition) = build_sequence_condition(seq_col, op_type) {
             where_conditions.push(condition);
         }
@@ -748,6 +756,28 @@ WHERE am.holder = tp.holder
             sql.ends_with(
                 "WHERE am.holder = tp.holder\n  AND tp.rindexer_sequence_id >= am.rindexer_sequence_id"
             ),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn arithmetic_update_applies_events_in_any_order() {
+        let statement =
+            build_batch_statement(TABLE, BatchOperationType::Update, &[arithmetic_row()], None)
+                .expect("statement");
+
+        let (sql, params) = query_parts(statement);
+        assert_eq!(params, 5);
+        let latest = "CASE WHEN tp.rindexer_sequence_id >= am.rindexer_sequence_id";
+        assert!(
+            sql.ends_with(&format!(
+                "SET last_block = {latest} THEN tp.last_block ELSE am.last_block END, \
+                 rindexer_sequence_id = {latest} THEN tp.rindexer_sequence_id \
+                 ELSE am.rindexer_sequence_id END, \
+                 balance = am.balance - tp.balance\n\
+                 FROM to_process tp\n\
+                 WHERE am.network = tp.network\n  AND am.holder = tp.holder"
+            )),
             "{sql}"
         );
     }

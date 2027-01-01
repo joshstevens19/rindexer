@@ -174,6 +174,19 @@ pub fn build_set_clause(column: &ColumnInfo, clause_type: SetClauseType) -> Stri
     }
 }
 
+/// Builds a SET clause for UPDATE operations that keeps the latest value by sequence, while
+/// arithmetic columns of the same update accumulate regardless of processing order.
+pub fn build_set_clause_latest_by_sequence(column: &ColumnInfo, sequence_col: &str) -> String {
+    let column_name = quote_identifier(column.table_column.unwrap_or(column.name));
+    let tp_col = format!("tp.{}", quote_identifier(column.name));
+    let sequence_name = quote_identifier(sequence_col);
+
+    format!(
+        "{} = CASE WHEN tp.{} >= am.{} THEN {} ELSE am.{} END",
+        column_name, sequence_name, sequence_name, tp_col, column_name
+    )
+}
+
 /// Type of SET clause to generate.
 pub enum SetClauseType {
     Set,

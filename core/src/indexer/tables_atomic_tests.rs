@@ -1731,6 +1731,51 @@ events:
     }
 }
 
+/// An `update` counts every event in its arithmetic columns, even when a later event already
+/// wrote the row, while its `set` columns keep the value of the latest event.
+#[tokio::test]
+async fn updates_add_the_values_of_older_events() {
+    let harness = Harness::start("updates", "Transfer", None).await;
+    let balances = harness.runtime(parse_table(
+        r#"
+name: balances
+columns:
+  - { name: holder, type: address }
+  - { name: balance, type: int256, default: "0" }
+  - { name: highest_sent, type: uint256, default: "0" }
+  - { name: last_sent, type: uint256, default: "0" }
+events:
+  - event: Transfer
+    operations:
+      - type: upsert
+        where: { holder: $to }
+        set:
+          - { column: balance, action: add, value: $value }
+      - type: update
+        where: { holder: $from }
+        set:
+          - { column: balance, action: subtract, value: $value }
+          - { column: highest_sent, action: max, value: $value }
+          - { column: last_sent, action: set, value: $value }
+"#,
+    ));
+    harness.create_table(&balances).await;
+    let tables = [balances];
+
+    // The last transfer of the batch credits 0xAA before the second one debits it.
+    let batch =
+        transfer_events(BASE_BLOCK, &[(0x11, 0xAA, 1_000), (0xAA, 0xBB, 30), (0xBB, 0xAA, 5)]);
+    let newer = transfer_events(BASE_BLOCK + 10, &[(0xAA, 0xBB, 40)]);
+    let older = transfer_events(BASE_BLOCK - 10, &[(0xAA, 0xBB, 60)]);
+    for events in [&batch, &newer, &older, &older] {
+        harness.run_batch(&tables, "Transfer", events).await.expect("the batch must commit");
+    }
+    assert_eq!(
+        harness.rows(&tables[0]).await,
+        [format!("({},875,60,40)", hex(addr(0xAA))), format!("({},125,5,5)", hex(addr(0xBB)))]
+    );
+}
+
 /// `global: true` with `cross_chain: true`, like `global_supply` in the docs: no column of the
 /// manifest identifies the row.
 #[tokio::test]
