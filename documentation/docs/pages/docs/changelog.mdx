@@ -6,6 +6,8 @@
 ### Bug fixes
 -------------------------------------------------
 
+- fix: `10^18` without spaces now works in expressions the same as `10 ^ 18`. Before, `value >= 10^18` in a chat `filter_expression` failed to parse and dropped every event, and in a custom table such an `if:` or `$amount / 10^18` stopped rindexer at startup. Chat filters written this way now start sending
+
 ### Features
 -------------------------------------------------
 

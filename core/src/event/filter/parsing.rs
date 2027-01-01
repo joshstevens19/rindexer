@@ -26,8 +26,8 @@ fn is_keyword(ident: &str) -> bool {
 }
 
 /// Common delimiters that can follow a literal value
-const COMMON_DELIMITERS: [char; 14] =
-    [')', '(', ',', '=', '!', '>', '<', '&', '|', ']', '+', '-', '*', '/'];
+const COMMON_DELIMITERS: [char; 15] =
+    [')', '(', ',', '=', '!', '>', '<', '&', '|', ']', '+', '-', '*', '/', '^'];
 
 /// --- Parser functions ---
 /// Parses boolean literals into `LiteralValue::Bool`
@@ -1042,6 +1042,33 @@ mod tests {
             )),
         });
         assert_parses_ok(parse_condition, expr_mixed, expected_mixed, "");
+    }
+
+    #[test]
+    fn test_power_operator_without_spaces() {
+        // `10^18` has to parse the same as `10 ^ 18`
+        for (compact, spaced) in [
+            ("value >= 10^18", "value >= 10 ^ 18"),
+            ("$value >= 5 * 10^18", "$value >= 5 * 10 ^ 18"),
+            ("value / 10^18 > 100 && from != to", "value / 10 ^ 18 > 100 && from != to"),
+            ("value > (10^18)", "value > (10 ^ 18)"),
+        ] {
+            let parsed = parse(compact).unwrap_or_else(|e| panic!("`{compact}` failed: {e}"));
+            assert_eq!(parsed, parse(spaced).unwrap());
+        }
+
+        for (compact, spaced) in
+            [("$amount / 10^18", "$amount / 10 ^ 18"), ("10^$decimals", "10 ^ $decimals")]
+        {
+            let parsed = parse_arithmetic_expression(compact)
+                .unwrap_or_else(|e| panic!("`{compact}` failed: {e}"));
+            assert_eq!(parsed, parse_arithmetic_expression(spaced).unwrap());
+        }
+
+        let data = serde_json::json!({ "value": "2000000000000000000" });
+        let matches = |expr| crate::event::filter_by_expression(expr, &data).unwrap();
+        assert!(matches("value >= 10^18"));
+        assert!(!matches("value >= 10^19"));
     }
 
     #[test]
