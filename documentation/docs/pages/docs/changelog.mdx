@@ -10,6 +10,8 @@
 - fix: custom tables now read the fields of a struct by name everywhere, such as `$order.amount` in `if:`, `$if()` and arithmetic, and the elements of an `iterate` over an array of structs. Before, only `value: $order.amount` alone worked: `if: "$order.amount > 0"`, an example of the docs, skipped every event without an error
 - fix: a reorg now takes back what the removed blocks added to Postgres custom tables whose key is a `bytes32` event param, such as a pool id or an order hash. Before, the rollback looked for the bytes of the raw event, but these columns store the hex text, so it found no row and kept the amounts, without an error. `if:` conditions on a `bytes32` param had the same problem. Amounts that are already wrong stay wrong until the table is indexed again
 
+- fix: `10^18` without spaces now works in expressions the same as `10 ^ 18`. Before, `value >= 10^18` in a chat `filter_expression` failed to parse and dropped every event, and in a custom table such an `if:` or `$amount / 10^18` stopped rindexer at startup. Chat filters written this way now start sending
+
 ### Features
 -------------------------------------------------
 
