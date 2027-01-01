@@ -12,6 +12,7 @@
 
 ### Features
 -------------------------------------------------
+- feat: native transfer indexing no longer clones every block and transaction before filtering — it now walks them by reference and only clones the transactions that are native transfers, so batches with many transactions allocate far less memory
 
 ## Releases
 -------------------------------------------------

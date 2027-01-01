@@ -667,11 +667,14 @@ async fn native_transfer_block_consumer_inner(
         .iter()
         .fold((U64::MAX, U64::ZERO), |(min, max), &num| (cmp::min(min, num), cmp::max(max, num)));
 
+    // Native transfers are a tiny fraction of all txs (value > 0, empty input, has a
+    // `to`). Walk blocks and txs by reference and clone only the txs that match,
+    // instead of cloning every block and every tx up front and discarding ~99%.
     let native_transfers = blocks
-        .clone()
-        .into_iter()
+        .iter()
         .flat_map(|b| {
-            b.transactions.clone().into_transactions().map(move |tx| (b.header.timestamp, tx))
+            let ts = b.header.timestamp;
+            b.transactions.txns().map(move |tx| (ts, tx))
         })
         .filter_map(|(ts, tx)| {
             let is_empty_input = tx.input().is_empty();
@@ -681,7 +684,7 @@ async fn native_transfer_block_consumer_inner(
             if has_to_address && is_empty_input && !is_value_zero {
                 let to = tx.to().unwrap();
                 Some(TraceResult::new_native_transfer(
-                    tx,
+                    tx.clone(),
                     ts,
                     to,
                     network_name,
