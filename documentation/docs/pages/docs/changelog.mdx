@@ -8,6 +8,7 @@
 - fix: in Postgres custom tables, an operation is no longer skipped when an earlier operation of the same event or cron run wrote the same row. Before, an `update` did nothing on this row, and neither did the `set` columns of an `upsert`, so for example two `upsert` operations with different `if:` conditions could not write different columns of a row
 
 - fix: custom tables now read the fields of a struct by name everywhere, such as `$order.amount` in `if:`, `$if()` and arithmetic, and the elements of an `iterate` over an array of structs. Before, only `value: $order.amount` alone worked: `if: "$order.amount > 0"`, an example of the docs, skipped every event without an error
+- fix: a reorg now takes back what the removed blocks added to Postgres custom tables whose key is a `bytes32` event param, such as a pool id or an order hash. Before, the rollback looked for the bytes of the raw event, but these columns store the hex text, so it found no row and kept the amounts, without an error. `if:` conditions on a `bytes32` param had the same problem. Amounts that are already wrong stay wrong until the table is indexed again
 
 ### Features
 -------------------------------------------------

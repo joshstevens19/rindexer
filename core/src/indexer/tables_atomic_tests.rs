@@ -39,26 +39,28 @@ use crate::database::postgres::{
     write_mode::PgWriteMode,
 };
 use crate::{
+    abi::ABIInput,
     database::{
         generate::{
             drop_tables_for_indexer_sql, generate_indexer_contract_schema_name, generate_tables_sql,
         },
         postgres::generate::{
-            generate_derived_op_log_table_sql, generate_internal_event_table_name,
-            generate_reorg_block_hashes_table_sql,
+            generate_columns_with_data_types, generate_derived_op_log_table_sql,
+            generate_internal_event_table_name, generate_reorg_block_hashes_table_sql,
         },
-        sql_type_wrapper::EthereumSqlTypeWrapper,
+        sql_type_wrapper::{map_log_params_to_ethereum_wrapper, EthereumSqlTypeWrapper},
     },
+    helpers::camel_to_snake,
     indexer::{
         reorg::{
             task::ReorgTask, BlockChainWindow, DerivedColumnJournal, DerivedTableInfo,
-            EventTableInfo,
+            DerivedTableRollbackPlan, EventTableInfo,
         },
         start::build_derived_tables_for_event,
         Indexer,
     },
     manifest::{
-        contract::{injected_columns, SetAction, Table},
+        contract::{injected_columns, ColumnType, SetAction, Table},
         core::Constants,
         native_transfer::NativeTransfers,
     },
@@ -811,13 +813,25 @@ impl Harness {
     /// Rolls `block` and the next ones back like the reorg coordinator, with `table` as the only
     /// custom table.
     async fn reorg(&self, block: u64, table: DerivedTableInfo) {
+        let raw_table = self.raw_table.rsplit('.').next().unwrap();
+        self.reorg_with_plan(block, raw_table, vec![table], &Default::default()).await;
+    }
+
+    /// Same as [`Self::reorg`], with the types that the rollback reads in `raw_table`.
+    async fn reorg_with_plan(
+        &self,
+        block: u64,
+        raw_table: &str,
+        derived_tables: Vec<DerivedTableInfo>,
+        plan: &DerivedTableRollbackPlan,
+    ) {
         self.client
             .batch_execute(&generate_reorg_block_hashes_table_sql())
             .await
             .expect("failed to create the block hash table");
         let raw_events = EventTableInfo::try_new(
             self.schema.clone(),
-            self.raw_table.rsplit('.').next().unwrap().to_string(),
+            raw_table.to_string(),
             self.cursor_table.clone(),
             INDEXER.to_string(),
             self.contract.clone(),
@@ -830,17 +844,72 @@ impl Harness {
             detection_point: block + 100,
             event_tables: vec![raw_events],
             canonical_blocks: vec![],
-            derived_tables: vec![table],
+            derived_tables,
         };
-        task.execute(
+        task.execute_with_rollback_plan(
             &mut BlockChainWindow::try_new(32).unwrap(),
             Some(&self.client),
             #[cfg(feature = "clickhouse")]
             None,
             None,
+            plan,
         )
         .await
         .expect("the reorg must be handled");
+    }
+
+    /// Stores `events` in a raw event table with the columns that rindexer creates for `inputs`.
+    async fn store_raw_events(&self, event_name: &str, inputs: &[ABIInput], events: &[EventData]) {
+        let event_table = format!("{}.{}", self.schema, event_name.to_lowercase());
+        let event_columns = generate_columns_with_data_types(inputs).join(", ");
+        self.client
+            .batch_execute(&format!(
+                "CREATE TABLE IF NOT EXISTS {event_table} \
+                 ({event_columns}, network TEXT, block_number NUMERIC, tx_hash TEXT)"
+            ))
+            .await
+            .expect("failed to create the event table");
+        let names: Vec<_> =
+            inputs.iter().map(|input| camel_to_snake(&input.name)).chain(raw_columns()).collect();
+        let rows: Vec<_> = events
+            .iter()
+            .zip(raw_rows(events))
+            .map(|((params, ..), row)| {
+                [map_log_params_to_ethereum_wrapper(inputs, params), row].concat()
+            })
+            .collect();
+        self.client.insert_bulk(&event_table, &names, &rows).await.expect("raw events");
+    }
+
+    /// Same as [`Self::reorg`] for `tables`, from the events that [`Self::store_raw_events`] stored.
+    async fn reorg_with_raw_events(
+        &self,
+        block: u64,
+        event_name: &str,
+        inputs: &[ABIInput],
+        tables: &[TableRuntime],
+    ) {
+        let types: HashMap<_, _> = inputs
+            .iter()
+            .filter_map(|input| {
+                Some((camel_to_snake(&input.name), ColumnType::from_solidity_type(&input.type_)?))
+            })
+            .collect();
+        let (mut derived_tables, mut plans) = (HashMap::new(), HashMap::new());
+        build_derived_tables_for_event(
+            event_name,
+            INDEXER,
+            &self.contract,
+            NETWORK,
+            &types,
+            tables,
+            &mut derived_tables,
+            &mut plans,
+        )
+        .expect("the tables must be part of the rollback");
+        let derived_tables = derived_tables.remove(NETWORK).unwrap();
+        let raw_table = event_name.to_lowercase();
+        self.reorg_with_plan(block, &raw_table, derived_tables, &plans[NETWORK]).await;
     }
 
     /// The manifest columns of every row, without the injected metadata.
@@ -1959,6 +2028,69 @@ events:
     harness.reorg(BASE_BLOCK + 1, journaled_table(&tables[0])).await;
     assert_eq!(harness.rows(&tables[0]).await, before);
     assert_eq!(harness.journal_count().await, 3 * 12, "the reorged entries are deleted");
+}
+
+/// Raw event tables store the bytes of a `bytes32`. Custom tables store its hex text, but its bytes
+/// in a `bytes` column.
+#[tokio::test]
+async fn reorg_reads_the_bytes32_of_the_raw_events() {
+    let harness = Harness::start("pools", "Swap", None).await;
+    let inputs: Vec<ABIInput> = serde_json::from_str(
+        r#"[{"name": "poolId", "type": "bytes32"}, {"name": "amount", "type": "uint256"}]"#,
+    )
+    .unwrap();
+    let table = |name: &str, key: &str, operation: &str| {
+        harness.runtime(parse_table(&format!(
+            r#"
+name: {name}
+{key}
+  - {{ name: swaps, type: uint256 }}
+  - {{ name: volume, type: uint256 }}
+events:
+  - event: Swap
+    operations:
+      - type: upsert
+        {operation}
+        set:
+          - {{ column: swaps, action: increment }}
+          - {{ column: volume, action: add, value: $amount }}
+"#
+        )))
+    };
+    let first_pool = B256::with_last_byte(1);
+    let tables = [
+        table("by_pool", "columns:\n  - { name: pool, type: bytes32 }", "where: { pool: $poolId }"),
+        table("by_text", "columns:\n  - { name: pool, type: string }", "where: { pool: $poolId }"),
+        table("by_bytes", "columns:\n  - { name: pool, type: bytes }", "where: { pool: $poolId }"),
+        table("first_pool", "global: true\ncolumns:", &format!("if: \"$poolId == {first_pool}\"")),
+    ];
+    for table in &tables {
+        harness.create_table(table).await;
+    }
+
+    let swap = |block: u64, pool: u8, amount: u64| {
+        let params = vec![
+            LogParam::new(
+                "poolId".to_string(),
+                DynSolValue::FixedBytes(B256::with_last_byte(pool), 32),
+            ),
+            LogParam::new("amount".to_string(), DynSolValue::Uint(U256::from(amount), 256)),
+        ];
+        (params, NETWORK.to_string(), metadata(block, 0))
+    };
+    let events = [swap(BASE_BLOCK, 1, 10), swap(BASE_BLOCK + 1, 2, 30), swap(BASE_BLOCK + 2, 1, 5)];
+    harness.store_raw_events("Swap", &inputs, &events).await;
+    harness.run_batch(&tables, "Swap", &events).await.expect("the batch must commit");
+    harness.reorg_with_raw_events(BASE_BLOCK + 2, "Swap", &inputs, &tables).await;
+
+    let by_pool: &[&str] = &["(1,10)", "(1,30)"];
+    for (table, expected) in tables.iter().zip([by_pool, by_pool, by_pool, &["(1,10)"]]) {
+        let name = &table.full_table_name;
+        let sql = format!("SELECT ROW(swaps, volume)::TEXT FROM {name} ORDER BY volume");
+        let rows = harness.client.query(&sql, &[]).await.expect("failed to read the table");
+        let rows: Vec<String> = rows.into_iter().map(|row| row.get(0)).collect();
+        assert_eq!(rows, expected, "{name}");
+    }
 }
 
 /// A global table has no key, and a cross-chain table gets back the value of another network.

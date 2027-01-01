@@ -538,9 +538,21 @@ impl ReversalSource<'_> {
     }
 
     fn variable_expression(&self, variable: &ConditionLeft<'_>) -> String {
+        match (self.raw_variable(variable), self.dialect) {
+            // Raw PostgreSQL event tables store the 32 bytes, but conditions compare the hex text.
+            ((expression, Some(ColumnType::Bytes32)), SqlDialect::Postgres) => {
+                format!("('0x' || ENCODE({}, 'hex'))", expression)
+            }
+            ((expression, Some(column_type)), dialect) => dialect.cast(expression, &column_type),
+            ((expression, None), _) => expression,
+        }
+    }
+
+    /// `variable` as the raw event table has it, with its type if it is known.
+    fn raw_variable(&self, variable: &ConditionLeft<'_>) -> (String, Option<ColumnType>) {
         let base = event_field_to_db_column(variable.base_name());
         if let Some(binding) = self.iterate.iter().find(|binding| binding.alias == base) {
-            return self.iterate_variable_expression(variable, binding);
+            return self.raw_iterate_variable(variable, binding);
         }
 
         let mut field_parts = vec![variable.base_name()];
@@ -599,17 +611,14 @@ impl ReversalSource<'_> {
             }
         }
 
-        match column_type {
-            Some(column_type) => self.dialect.cast(expression, &column_type),
-            None => expression,
-        }
+        (expression, column_type)
     }
 
-    fn iterate_variable_expression(
+    fn raw_iterate_variable(
         &self,
         variable: &ConditionLeft<'_>,
         binding: &RollbackIterateBinding,
-    ) -> String {
+    ) -> (String, Option<ColumnType>) {
         let mut expression = self.column(&binding.alias);
         let mut column_type = self.source_column_types.get(&binding.alias).cloned();
 
@@ -646,6 +655,8 @@ impl ReversalSource<'_> {
                     SqlDialect::Clickhouse => expression,
                 };
             }
+            // JSON has the hex text of a `bytes32` already.
+            column_type = column_type.filter(|column_type| *column_type != ColumnType::Bytes32);
         } else {
             for accessor in variable.accessors() {
                 if let Accessor::Index(index) = accessor {
@@ -657,15 +668,21 @@ impl ReversalSource<'_> {
             }
         }
 
-        match column_type {
-            Some(column_type) => self.dialect.cast(expression, &column_type),
-            None => expression,
-        }
+        (expression, column_type)
     }
 
-    fn operand(&self, operand: &str) -> anyhow::Result<String> {
+    /// The event field `operand`, as a custom table column of this type stores it.
+    fn operand(&self, operand: &str, column_type: Option<&ColumnType>) -> anyhow::Result<String> {
         let variable = parse_event_operand(operand, "rollback operand")?;
-        Ok(self.variable_expression(&variable))
+        let expression = match column_type {
+            // Only `bytes` columns store the bytes of a `bytes32`, the other ones its hex text.
+            Some(ColumnType::Bytes) => self.raw_variable(&variable).0,
+            _ => self.variable_expression(&variable),
+        };
+        Ok(match column_type {
+            Some(column_type) => self.dialect.cast(expression, column_type),
+            None => expression,
+        })
     }
 
     fn iterate_length_mismatch(&self) -> Option<String> {
@@ -1072,11 +1089,7 @@ impl ReorgTask {
                         .where_columns
                         .iter()
                         .map(|(derived_column, event_column)| {
-                            let expression = source.operand(event_column)?;
-                            Ok(match derived_column_types.get(derived_column) {
-                                Some(column_type) => dialect.cast(expression, column_type),
-                                None => expression,
-                            })
+                            source.operand(event_column, derived_column_types.get(derived_column))
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     let group = group_expressions.join(", ");
@@ -1105,11 +1118,8 @@ impl ReorgTask {
                             if *is_counter {
                                 Ok(format!("COUNT(*) AS {}", alias))
                             } else {
-                                let expression = source.operand(event_column)?;
-                                let expression = match derived_column_types.get(derived_column) {
-                                    Some(column_type) => dialect.cast(expression, column_type),
-                                    None => expression,
-                                };
+                                let column_type = derived_column_types.get(derived_column);
+                                let expression = source.operand(event_column, column_type)?;
                                 Ok(format!("SUM({}) AS {}", expression, alias))
                             }
                         })
@@ -2332,11 +2342,11 @@ mod tests {
             "arrayElement(_rindexer_event.`ids`, 1) > 0"
         );
         assert_eq!(
-            pg_source.operand("data.amount").unwrap(),
+            pg_source.operand("data.amount", None).unwrap(),
             "CAST(_rindexer_event.\"data_amount\" AS NUMERIC)"
         );
         assert_eq!(
-            pg_source.operand("ids[0]").unwrap(),
+            pg_source.operand("ids[0]", None).unwrap(),
             "CAST((_rindexer_event.\"ids\")[1] AS NUMERIC)"
         );
         assert!(
@@ -2348,6 +2358,48 @@ mod tests {
             "id::NUMERIC > 7",
             "validated legacy SQL conditions remain compatible"
         );
+    }
+
+    #[test]
+    fn bytes32_is_read_as_custom_tables_store_it() {
+        let bytes32 = ColumnType::Bytes32;
+        let source_column_types = HashMap::from([
+            ("id".to_string(), bytes32.clone()),
+            ("ids".to_string(), ColumnType::Array(Box::new(bytes32.clone()))),
+            ("fill.id".to_string(), bytes32),
+        ]);
+        // A tuple array is stored as JSON, where a `bytes32` is hex text already
+        let iterate = [RollbackIterateBinding {
+            array_field: "fills".to_string(),
+            alias: "fill".to_string(),
+            storage: IterateStorage::PostgresJsonb,
+        }];
+        let bytes = Some(&ColumnType::Bytes);
+        for (dialect, field, column_type, expected) in [
+            (SqlDialect::Postgres, "id", None, "('0x' || ENCODE(_rindexer_event.\"id\", 'hex'))"),
+            (SqlDialect::Postgres, "id", bytes, "CAST(_rindexer_event.\"id\" AS BYTEA)"),
+            (
+                SqlDialect::Postgres,
+                "ids[0]",
+                None,
+                "('0x' || ENCODE((_rindexer_event.\"ids\")[1], 'hex'))",
+            ),
+            (
+                SqlDialect::Postgres,
+                "fill.id",
+                None,
+                "jsonb_extract_path_text(_rindexer_iter.\"fill\", 'id')",
+            ),
+            (SqlDialect::Clickhouse, "id", None, "_rindexer_event.`id`"),
+            (SqlDialect::Clickhouse, "id", bytes, "_rindexer_event.`id`"),
+        ] {
+            let source = ReversalSource {
+                dialect,
+                iterate: &iterate,
+                source_column_types: &source_column_types,
+            };
+            assert_eq!(source.operand(field, column_type).unwrap(), expected);
+        }
     }
 
     // ======================================================================
