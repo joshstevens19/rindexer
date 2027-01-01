@@ -699,6 +699,7 @@ events:
 2. All arrays must have the same length (they're processed in parallel)
 3. For each index, the operations are executed with the aliased values bound
 4. Use the aliases (`$token_id`, `$amount`) in `where`, `if`, and `set` clauses
+5. For an array of structs, use the fields of the alias: with `"$orders as order"`, `$order.maker` is the maker of each order
 
 :::tip[Single Transfers]
 For `TransferSingle` events (which don't have arrays), you don't need `iterate` - just reference `$id` and `$value` directly.

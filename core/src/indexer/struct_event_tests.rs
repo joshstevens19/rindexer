@@ -164,6 +164,16 @@ fn struct_inside_a_struct_array_is_stored_as_json() {
 
 /// The `amount` column of every row that a custom table insert resolves from the two logs.
 async fn table_amounts(internal_types: bool, value: &str, condition: &str) -> Vec<Option<String>> {
+    iterated_table_amounts(internal_types, "", value, condition).await
+}
+
+/// Same as [`table_amounts`], with an `iterate` binding.
+async fn iterated_table_amounts(
+    internal_types: bool,
+    iterate: &str,
+    value: &str,
+    condition: &str,
+) -> Vec<Option<String>> {
     let table = serde_yaml::from_str(&format!(
         r#"
 name: fills
@@ -174,6 +184,7 @@ columns:
     type: uint256
 events:
   - event: Filled
+    iterate: [{iterate}]
     operations:
       - type: insert
         if: "{condition}"
@@ -248,5 +259,45 @@ async fn custom_table_condition_reads_a_struct_field() {
             table_amounts(internal_types, "$order.amount", "order.1 > 600").await,
             [Some("U256Numeric(900)".to_string())]
         );
+    }
+}
+
+/// The `amount` values as the table stores them.
+fn amounts(values: &[u64]) -> Vec<Option<String>> {
+    values.iter().map(|value| Some(format!("U256Numeric({value})"))).collect()
+}
+
+#[tokio::test]
+async fn custom_table_expressions_read_struct_fields_by_name() {
+    for internal_types in [false, true] {
+        for (value, condition, expected) in [
+            ("$order.amount", "$order.amount > 600", [900].as_slice()),
+            ("$order.amount", "$order.asset.chainId == 10 && $legs[1].amount == 502", &[500]),
+            ("$order.amount * 2", "$id > 0", &[1000, 1800]),
+            ("$if($order.amount > 600, $order.amount, 1)", "$id > 0", &[1, 900]),
+        ] {
+            assert_eq!(
+                table_amounts(internal_types, value, condition).await,
+                amounts(expected),
+                "{value} if {condition}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn custom_table_iterates_over_a_struct_array() {
+    for internal_types in [false, true] {
+        for (condition, expected) in [
+            ("$id > 0", [501, 502, 901, 902].as_slice()),
+            ("$leg.asset.chainId == 30", &[502, 902]),
+        ] {
+            assert_eq!(
+                iterated_table_amounts(internal_types, "$legs as leg", "$leg.amount", condition)
+                    .await,
+                amounts(expected),
+                "{condition}"
+            );
+        }
     }
 }
