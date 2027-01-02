@@ -38,7 +38,7 @@ in the [migration docs](https://alloy.rs/migrating-from-ethers/reference/).
 Once you have added the `alloy` crate and changed any of your project-specific code uses you can now run the rindexer
 codegen with `rindexer codegen typings`. This will regenerate the bindings with alloy code and types.
 
-:::warn
+:::warning
 If for some reason there are errors in your codegen file, please try deleting it before re-running. Otherwise raise an
 issue on github: https://github.com/joshstevens19/rindexer/issues.
 :::
@@ -86,13 +86,13 @@ The above includes all Vec, and Byte representation variants e.g. `VecB512`, etc
 The following types have been retained but should be consisted deprecated and may be removed:
 - `H160` -> Use `Address` types instead (Including all Vec, and Byte representation variants)
 
-:::warn
+:::warning
 A simple find and replace should handle most of these cases
 :::
 
 ## 4. Change advanced methods
 
-:::warn
+:::warning
 Most projects will by default use the underlying type, this is for when manual type manipulation is needed.
 :::
 

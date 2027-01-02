@@ -245,8 +245,10 @@ Reorgs can happen on the chain, this is when a block is removed from the chain a
 This can cause issues with the indexer indexed state if you turn `reorg_safe_distance` on it will keep a safe distance from the live
 latest block to avoid any reorg issues.
 
-Note if you are doing live indexing you will need to handle more advanced reorgs, support for advanced reorgs
-is in the backlog for rindexer.
+`true` uses a distance chosen for the chain, for example 20 blocks on Ethereum. You can also set a number of blocks.
+
+To index at the head and repair the data after a reorg, turn on
+[`reorg_handling`](/docs/start-building/yaml-config/networks#reorg_handling) on the network.
 
 :::info
 This is optional if you do not provide this it will index the latest blocks as soon as it is available for `debug`

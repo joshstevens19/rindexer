@@ -59,7 +59,7 @@ Not all changes are treated equally. Rindexer computes a diff to determine the a
 | Project type changed (rust / no-code) | **Rejected** — requires manual restart |
 | No meaningful change | Skipped |
 
-:::warn
+:::warning
 Project name changes are rejected because the name affects database schema naming. Changing it while running could cause data inconsistency. Stop the indexer, make the change, and restart manually.
 :::
 
@@ -138,7 +138,7 @@ Update the ConfigMap and rindexer will detect the change and restart:
 kubectl create configmap rindexer-config --from-file=rindexer.yaml -o yaml --dry-run=client | kubectl apply -f -
 ```
 
-:::warn
+:::warning
 Make sure `drop_each_run` is set to `false` in production. With `drop_each_run: true`, every restart drops and recreates your database tables.
 :::
 
