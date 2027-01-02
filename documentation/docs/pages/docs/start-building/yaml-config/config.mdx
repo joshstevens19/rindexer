@@ -46,10 +46,16 @@ config:
 
 ## callback_concurrency
 
-_Default: `2`_
+_Default: `1`_
 
-:::warn
+:::warning
 When "index_event_in_order" is enabled for an event, it will override this setting with `1` to ensure FIFO ordering.
+:::
+
+:::warning
+Above `1`, a batch can finish before an older one, and the last synced block moves past both. If rindexer stops before
+the older batch has succeeded, its events are skipped after the restart
+([#264](https://github.com/joshstevens19/rindexer/issues/264)).
 :::
 
 This setting controls the "network-event" handler callback rate. This allows us to have `n` concurrent handlers being
@@ -67,7 +73,7 @@ database connection pool limits, and resource constraints.
 This means we cannot reasonably benefit from increasing this number too high, and on the contrary, can suffer a decrease
 in throughput due to lock contention, and unwanted situations like connection pool exhaustion, deadlocks, and more.
 
-You may benefit from increasing this above `2` for very simple workloads, generally a value of `1` or `2` is optimal.
+You may benefit from increasing this above `1` for very simple workloads, generally a value of `1` or `2` is optimal.
 
 ```yaml [rindexer.yaml]
 name: rIndexer
@@ -83,7 +89,7 @@ Optionally configure a sample rate to improve the efficiency of large-block-rang
 
 If you do not want to sample either ignore the option or set it to `1.0`.
 
-:::warn
+:::warning
 Sampling is tradeoff and cannot guarantee 100% accuracy of timestamps, but is far more efficient whilst retaining high-accuracy.
 Only enable sampling if you can accept small inaccuracies in timestamps.
 :::
