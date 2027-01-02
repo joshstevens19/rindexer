@@ -123,24 +123,36 @@ This is only relevant for no-code projects. Rust projects already control column
 types directly via the generated `EthereumSqlTypeWrapper` types.
 :::
 
-By default no-code indexing stores addresses and large integers as hex strings
-(`CHAR`/`VARCHAR`), which is easy to read but space-heavy. Set `binary_storage: true`
-to persist those values as raw `BYTEA` instead, which roughly halves the on-disk size
-of those columns.
+By default no-code indexing stores addresses as hex strings (`CHAR(42)`) and large
+integers as decimal strings (`VARCHAR(78)`), which is easy to read. Set
+`binary_storage: true` to persist those values as raw `BYTEA` instead.
 
 When enabled, the affected columns are created as `BYTEA` (or `BYTEA[]`):
 
-- `address` (and `address[]`)
+- `address` (and `address[]`): 20 bytes, which is about half the on-disk size
 - `int`/`uint` wide enough to otherwise be stored as a string (size `>= 136`, e.g.
-  `uint256`, `int256`), and their arrays
+  `uint256`, `int256`), and their arrays: always a 32-byte big-endian word, in two's
+  complement for `int`. This only saves space for values above roughly `10^32`. Smaller
+  ones, like most token amounts, take more space than the decimal string
+
+Large integers in `BYTEA` columns cannot be cast to a number or summed in SQL without
+decoding them first, and the GraphQL API returns them as `0x...` hex words instead of
+decimal strings.
 
 Other columns are unchanged: small integers already use compact native numeric
 columns, `bytes`/`bytesN` are already stored as `BYTEA`, and `bool`/`string` keep
-their normal types.
+their normal types. The `contract_address`, `tx_hash` and `block_hash` columns that
+rindexer adds to every event row stay `CHAR`, and [custom tables](/docs/start-building/tables)
+keep their own column types.
 
-This field is optional and defaults to `false`. It only affects how new tables are
-created and how new rows are written, so enable it on a fresh database (or recreate
-the tables) rather than on tables that already hold hex-string data.
+This field is optional and defaults to `false`.
+
+:::warning
+Choose the value before the first run and do not change it once the tables exist, in either
+direction. rindexer does not convert existing tables: turning it on makes the inserts fail,
+and turning it off gives no error but writes text into the `BYTEA` columns, next to the binary
+rows. To change it, start from a fresh database or recreate the tables.
+:::
 
 ```yaml [rindexer.yaml]
 name: rETHIndexer

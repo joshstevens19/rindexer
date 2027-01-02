@@ -87,7 +87,7 @@ github branch - https://github.com/joshstevens19/rindexer/tree/release/1.3.0
 
 ### Features
 -------------------------------------------------
-- feat: **Binary storage for no-code Postgres** — new `storage.postgres.binary_storage` flag (default `false`) persists addresses and large `int`/`uint` values as raw `BYTEA` instead of hex strings, roughly halving on-disk size for those columns. Opt-in and Postgres-only; affected columns (`address`, `int`/`uint` with size `>= 136`, and their arrays) are created as `BYTEA`/`BYTEA[]`, while small integers, `bytes`/`bytesN` and other types are unchanged. Enable on a fresh database or recreate the tables, since it changes column types and how rows are written ([#141](https://github.com/joshstevens19/rindexer/issues/141)).
+- feat: **Binary storage for no-code Postgres** — new `storage.postgres.binary_storage` flag (default `false`) persists addresses and large `int`/`uint` values as raw `BYTEA` instead of strings. Addresses take about half the on-disk size; large integers become 32-byte words, which only saves space for values above roughly `10^32`. Opt-in and Postgres-only; affected columns (`address`, `int`/`uint` with size `>= 136`, and their arrays) are created as `BYTEA`/`BYTEA[]`, while small integers, `bytes`/`bytesN` and other types are unchanged. Enable on a fresh database or recreate the tables, since it changes column types and how rows are written ([#141](https://github.com/joshstevens19/rindexer/issues/141)).
 
 # 1.2.3 - 24th December 2026
 
