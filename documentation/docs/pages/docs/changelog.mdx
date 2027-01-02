@@ -13,6 +13,8 @@
 - fix: `10^18` without spaces now works in expressions the same as `10 ^ 18`. Before, `value >= 10^18` in a chat `filter_expression` failed to parse and dropped every event, and in a custom table such an `if:` or `$amount / 10^18` stopped rindexer at startup. Chat filters written this way now start sending
 - fix: in Postgres custom tables, an `update` operation now applies its `add`, `subtract`, `max`, `min`, `increment` and `decrement` columns for every event, as an `upsert` does. Before, it skipped an event when a later one had already written the row, for example a debit followed by a credit of the same account in one batch, so balances were wrong. Rows already stored are not repaired, so re-index the tables that use such an operation
 
+- fix: `rindexer codegen graphql` now writes the queries for every event. Before, an event whose plural is more than its name with an `s`, such as `Supply` (`allSupplies`) or `Batch` (`allBatches`), got no paged query file, and an event that starts with `All`, such as `Allocated`, got no single row query file. Run `rindexer codegen graphql` again to get the missing files
+
 ### Features
 -------------------------------------------------
 - feat: native transfer indexing no longer clones every block and transaction before filtering — it now walks them by reference and only clones the transactions that are native transfers, so batches with many transactions allocate far less memory
