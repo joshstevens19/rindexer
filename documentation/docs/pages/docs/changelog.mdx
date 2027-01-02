@@ -6,6 +6,8 @@
 ### Bug fixes
 -------------------------------------------------
 
+- fix: `rindexer codegen graphql` now writes the queries for every event. Before, an event whose plural is more than its name with an `s`, such as `Supply` (`allSupplies`) or `Batch` (`allBatches`), got no paged query file, and an event that starts with `All`, such as `Allocated`, got no single row query file. Run `rindexer codegen graphql` again to get the missing files
+
 ### Features
 -------------------------------------------------
 
