@@ -19,6 +19,8 @@
 -------------------------------------------------
 - feat: native transfer indexing no longer clones every block and transaction before filtering — it now walks them by reference and only clones the transactions that are native transfers, so batches with many transactions allocate far less memory
 
+- feat: streaming events to sinks (SNS, webhooks, Kafka, RabbitMQ, Redis, Cloudflare Queues) now moves each filtered batch straight into its outgoing message instead of cloning it a second time, and keeps only the batch length — not the whole batch — in memory while the message is in flight, so fanning out large batches allocates less memory
+
 ## Releases
 -------------------------------------------------
 
