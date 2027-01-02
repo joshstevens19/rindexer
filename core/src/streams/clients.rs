@@ -415,11 +415,11 @@ impl StreamsClients {
         &self,
         events: &[StreamEvent],
         event_message: &EventMessage,
-        chunk: &[Value],
+        chunk: Vec<Value>,
     ) -> String {
         let chunk_message = EventMessage {
             event_name: self.get_event_name(events, event_message),
-            event_data: Value::Array(chunk.to_vec()),
+            event_data: Value::Array(chunk),
             event_signature_hash: event_message.event_signature_hash,
             network: event_message.network.clone(),
             block_number: event_message.block_number,
@@ -433,11 +433,11 @@ impl StreamsClients {
         &self,
         events: &[StreamEvent],
         event_message: &EventMessage,
-        chunk: &[Value],
+        chunk: Vec<Value>,
     ) -> Value {
         let chunk_message = EventMessage {
             event_name: self.get_event_name(events, event_message),
-            event_data: Value::Array(chunk.to_vec()),
+            event_data: Value::Array(chunk),
             event_signature_hash: event_message.event_signature_hash,
             network: event_message.network.clone(),
             block_number: event_message.block_number,
@@ -614,14 +614,14 @@ impl StreamsClients {
                     self.generate_publish_message_id(id, index, &config.prefix_id);
                 let client = Arc::clone(&client);
                 let topic_arn = config.topic_arn.clone();
+                let count = filtered_chunk.len();
                 let publish_message =
-                    self.create_chunk_message_raw(&config.events, event_message, &filtered_chunk);
+                    self.create_chunk_message_raw(&config.events, event_message, filtered_chunk);
                 task::spawn(async move {
                     let start = Instant::now();
                     let result =
                         client.publish(&publish_message_id, &topic_arn, &publish_message).await;
                     let duration = start.elapsed().as_secs_f64();
-                    let count = filtered_chunk.len();
 
                     stream_metrics::record_stream_operation(
                         stream_type::SNS,
@@ -655,15 +655,15 @@ impl StreamsClients {
                 let endpoint = config.endpoint.clone();
                 let shared_secret = config.shared_secret.clone();
                 let client = Arc::clone(&client);
+                let count = filtered_chunk.len();
                 let publish_message =
-                    self.create_chunk_message_json(&config.events, event_message, &filtered_chunk);
+                    self.create_chunk_message_json(&config.events, event_message, filtered_chunk);
                 task::spawn(async move {
                     let start = Instant::now();
                     let result = client
                         .publish(&publish_message_id, &endpoint, &shared_secret, &publish_message)
                         .await;
                     let duration = start.elapsed().as_secs_f64();
-                    let count = filtered_chunk.len();
 
                     stream_metrics::record_stream_operation(
                         stream_type::WEBHOOK,
@@ -699,8 +699,9 @@ impl StreamsClients {
                 let exchange = config.exchange.clone();
                 let exchange_type = config.exchange_type.clone();
                 let routing_key = config.routing_key.clone();
+                let count = filtered_chunk.len();
                 let publish_message =
-                    self.create_chunk_message_json(&config.events, event_message, &filtered_chunk);
+                    self.create_chunk_message_json(&config.events, event_message, filtered_chunk);
 
                 task::spawn(async move {
                     let start = Instant::now();
@@ -714,7 +715,6 @@ impl StreamsClients {
                         )
                         .await;
                     let duration = start.elapsed().as_secs_f64();
-                    let count = filtered_chunk.len();
 
                     stream_metrics::record_stream_operation(
                         stream_type::RABBITMQ,
@@ -748,15 +748,15 @@ impl StreamsClients {
                 let client = Arc::clone(&client);
                 let exchange = config.topic.clone();
                 let routing_key = config.key.clone();
+                let count = filtered_chunk.len();
                 let publish_message =
-                    self.create_chunk_message_json(&config.events, event_message, &filtered_chunk);
+                    self.create_chunk_message_json(&config.events, event_message, filtered_chunk);
                 task::spawn(async move {
                     let start = Instant::now();
                     let result = client
                         .publish(&publish_message_id, &exchange, &routing_key, &publish_message)
                         .await;
                     let duration = start.elapsed().as_secs_f64();
-                    let count = filtered_chunk.len();
 
                     stream_metrics::record_stream_operation(
                         stream_type::KAFKA,
@@ -789,15 +789,15 @@ impl StreamsClients {
                 let publish_message_id = self.generate_publish_message_id(id, index, &None);
                 let client = Arc::clone(&client);
                 let stream_name = config.stream_name.clone();
+                let count = filtered_chunk.len();
                 let publish_message =
-                    self.create_chunk_message_json(&config.events, event_message, &filtered_chunk);
+                    self.create_chunk_message_json(&config.events, event_message, filtered_chunk);
 
                 task::spawn(async move {
                     let start = Instant::now();
                     let result =
                         client.publish(&publish_message_id, &stream_name, &publish_message).await;
                     let duration = start.elapsed().as_secs_f64();
-                    let count = filtered_chunk.len();
 
                     stream_metrics::record_stream_operation(
                         stream_type::REDIS,
@@ -829,15 +829,15 @@ impl StreamsClients {
                 let publish_message_id = self.generate_publish_message_id(id, index, &None);
                 let client = Arc::clone(&client);
                 let queue_id = config.queue_id.clone();
+                let count = filtered_chunk.len();
                 let publish_message =
-                    self.create_chunk_message_json(&config.events, event_message, &filtered_chunk);
+                    self.create_chunk_message_json(&config.events, event_message, filtered_chunk);
 
                 task::spawn(async move {
                     let start = Instant::now();
                     let result =
                         client.publish(&publish_message_id, &queue_id, &publish_message).await;
                     let duration = start.elapsed().as_secs_f64();
-                    let count = filtered_chunk.len();
 
                     stream_metrics::record_stream_operation(
                         stream_type::CLOUDFLARE_QUEUES,
@@ -1695,7 +1695,7 @@ mod tests {
         let events = vec![stream_event("Transfer")];
         let msg = sample_event_message();
         let chunk = vec![json!({"from": "0x1"})];
-        let raw = empty_clients().create_chunk_message_raw(&events, &msg, &chunk);
+        let raw = empty_clients().create_chunk_message_raw(&events, &msg, chunk);
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["event_name"], "Transfer");
         assert_eq!(parsed["network"], "ethereum");
@@ -1707,7 +1707,7 @@ mod tests {
         let events = vec![stream_event_with_alias("Transfer", "Xfer")];
         let msg = sample_event_message();
         let chunk = vec![json!({"v": 1})];
-        let raw = empty_clients().create_chunk_message_raw(&events, &msg, &chunk);
+        let raw = empty_clients().create_chunk_message_raw(&events, &msg, chunk);
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["event_name"], "Xfer");
     }
@@ -1719,7 +1719,7 @@ mod tests {
         let events = vec![stream_event("Transfer")];
         let msg = sample_event_message();
         let chunk = vec![json!({"a": 1}), json!({"a": 2})];
-        let val = empty_clients().create_chunk_message_json(&events, &msg, &chunk);
+        let val = empty_clients().create_chunk_message_json(&events, &msg, chunk);
         assert_eq!(val["event_name"], "Transfer");
         assert_eq!(val["event_data"].as_array().unwrap().len(), 2);
         assert_eq!(val["network"], "ethereum");
